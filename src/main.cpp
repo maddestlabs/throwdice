@@ -12,6 +12,7 @@
 #if defined(_WIN32) && !defined(__EMSCRIPTEN__)
 #define GLFW_EXPOSE_NATIVE_WIN32
 #include <GLFW/glfw3native.h>
+#include <shellapi.h>
 #endif
 
 #if defined(__EMSCRIPTEN__)
@@ -24,6 +25,7 @@
 #include <cctype>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <iostream>
 #include <memory>
 #include <string>
@@ -68,8 +70,75 @@ enum HudAction : int {
     kActionNextTable     = 5,
     kActionToggleOverlay = 6,
     kActionTogglePicker  = 7,
+    kActionOpenGithub    = 8,
     kActionPickDieBase   = 100, // + static_cast<int>(DieType)
 };
+
+static constexpr const char* kGithubRepoUrl = "https://github.com/maddestlabs/throwdice";
+
+static void openExternalUrl(const char* url) {
+    if (!url || !*url) return;
+#if defined(__EMSCRIPTEN__)
+    const std::string urlStr(url);
+    EM_ASM({
+        var target = '';
+        for (var i = 0; i < $1; ++i) target += String.fromCharCode(HEAPU8[$0 + i]);
+        var opened = window.open(target, '_blank', 'noopener,noreferrer');
+        if (!opened) {
+            window.location.href = target;
+        }
+    }, urlStr.data(), static_cast<int>(urlStr.size()));
+#elif defined(_WIN32)
+    ShellExecuteA(nullptr, "open", url, nullptr, nullptr, SW_SHOWNORMAL);
+#elif defined(__APPLE__)
+    const std::string cmd = std::string("open \"") + url + "\" &";
+    [[maybe_unused]] int rc = std::system(cmd.c_str());
+#else
+    const std::string cmd = std::string("xdg-open \"") + url + "\" >/dev/null 2>&1 &";
+    [[maybe_unused]] int rc = std::system(cmd.c_str());
+#endif
+}
+
+// Lightweight batched vector GitHub Invertocat mark (zero textures, ~8 primitives)
+static void drawGithubMark(eatsbits::ui::BatchRenderer2D& renderer,
+                           float cx, float cy, float r) {
+    // Outer light circle
+    renderer.drawCircle(cx, cy, r, 0.90f, 0.94f, 0.91f, 0.92f, 28);
+
+    // Dark silhouette cutout matching the glass pill base
+    constexpr float kDr = 0.045f, kDg = 0.085f, kDb = 0.065f, kDa = 0.98f;
+
+    // Cat head (horizontal pill)
+    const float headW = r * 1.12f;
+    const float headH = r * 0.84f;
+    renderer.drawRoundedRect(cx - headW * 0.5f, cy - r * 0.48f, headW, headH,
+                             headH * 0.48f, kDr, kDg, kDb, kDa, 6);
+
+    // Left & right ears
+    renderer.drawTriangle(cx - r * 0.48f, cy - r * 0.24f,
+                          cx - r * 0.42f, cy - r * 0.70f,
+                          cx - r * 0.10f, cy - r * 0.42f,
+                          kDr, kDg, kDb, kDa);
+    renderer.drawTriangle(cx + r * 0.48f, cy - r * 0.24f,
+                          cx + r * 0.42f, cy - r * 0.70f,
+                          cx + r * 0.10f, cy - r * 0.42f,
+                          kDr, kDg, kDb, kDa);
+
+    // Torso extending cleanly through bottom rim
+    const float bodyW = r * 0.56f;
+    const float bodyH = r * 0.76f;
+    renderer.drawRoundedRect(cx - bodyW * 0.5f, cy + r * 0.26f, bodyW, bodyH,
+                             bodyW * 0.42f, kDr, kDg, kDb, kDa, 5);
+
+    // Curved tail on the left
+    const float tailW = std::max(1.4f, r * 0.16f);
+    renderer.drawLine(cx - r * 0.24f, cy + r * 0.68f,
+                      cx - r * 0.48f, cy + r * 0.66f, kDr, kDg, kDb, kDa, tailW);
+    renderer.drawLine(cx - r * 0.48f, cy + r * 0.66f,
+                      cx - r * 0.58f, cy + r * 0.50f, kDr, kDg, kDb, kDa, tailW);
+    renderer.drawLine(cx - r * 0.58f, cy + r * 0.50f,
+                      cx - r * 0.72f, cy + r * 0.46f, kDr, kDg, kDb, kDa, tailW * 0.85f);
+}
 
 static std::string dieTypeUpperLabel(tabletop::physics::DieType type) {
     switch (type) {
@@ -344,7 +413,9 @@ struct AppState {
     std::vector<HudButton> hudButtons;
     std::vector<HudButton> pickerButtons;
     float pickerPanelX{0.0f}, pickerPanelY{0.0f}, pickerPanelW{0.0f}, pickerPanelH{0.0f};
+    HudButton surfaceBadgeBtn{};
     HudButton totalBadgeBtn{};
+    HudButton githubBtn{};
 
     TableGesture tableGesture{};
     SlashTrailFade slashFade{};
@@ -726,7 +797,6 @@ struct AppState {
             { "-", false, dieCount <= 1, true, kActionRemoveDie },
             { dieTypeUpperLabel(activeDieType), showDiePicker, false, false, kActionTogglePicker },
             { "+", false, dieCount >= 12, true, kActionAddDie },
-            { "TABLE", false, false, false, kActionNextTable },
         };
 
         float totalW = 0.0f;
@@ -743,7 +813,20 @@ struct AppState {
         }
         totalW += gap * static_cast<float>(specs.size() - 1);
 
-        float curX = std::max(10.0f, (static_cast<float>(winW) - totalW) * 0.5f);
+        // Bottom-right GitHub repo icon button aligned with the bottom HUD baseline
+        const float ghSize = btnH;
+        const float ghX = std::max(10.0f, static_cast<float>(winW) - ghSize - 14.0f);
+        githubBtn = HudButton{
+            ghX, y, ghSize, ghSize,
+            "", false, false, fontSize, kActionOpenGithub
+        };
+
+        const float maxHudRight = ghX - gap;
+        float curX = (static_cast<float>(winW) - totalW) * 0.5f;
+        if (curX + totalW > maxHudRight) {
+            curX = maxHudRight - totalW;
+        }
+        curX = std::max(10.0f, curX);
         float pickerAnchorCx = static_cast<float>(winW) * 0.5f;
         for (size_t i = 0; i < specs.size(); ++i) {
             hudButtons.push_back(HudButton{
@@ -798,6 +881,17 @@ struct AppState {
         totalBadgeBtn = HudButton{
             badgeX, 14.0f, badgeW, 32.0f,
             diceStatus, showDiceOverlay, false, fontSize, kActionToggleOverlay
+        };
+
+        // Top-left table theme pill acts as a tap/click target to cycle through tables
+        const std::string surfaceText = activeThemeLabel + " (" + surfaceMaterialLabel(activeSurfaceMat) + ")";
+        const float maxSurfW = std::max(0.0f, badgeX - 24.0f);
+        const float surfW = std::min(maxSurfW,
+                                     eatsbits::ui::glyph::getVectorTextWidth(fontSize, surfaceText) + 28.0f);
+        const bool showSurfacePill = (surfW > 90.0f);
+        surfaceBadgeBtn = HudButton{
+            14.0f, 14.0f, showSurfacePill ? surfW : 0.0f, showSurfacePill ? 32.0f : 0.0f,
+            surfaceText, false, !showSurfacePill, fontSize, kActionNextTable
         };
     }
 
@@ -987,6 +1081,11 @@ struct AppState {
                 showDiePicker = !showDiePicker;
                 foley.triggerSound(solengine::FoleySound::Snap, 0.42f, 0.0f, showDiePicker ? 1.22f : 0.92f);
                 break;
+            case kActionOpenGithub:
+                showDiePicker = false;
+                foley.triggerSound(solengine::FoleySound::Snap, 0.36f, 0.35f, 1.15f);
+                openExternalUrl(kGithubRepoUrl);
+                break;
             default:
                 break;
         }
@@ -1116,8 +1215,16 @@ struct AppState {
                         handledHud = true;
                     }
                 }
+                if (!handledHud && surfaceBadgeBtn.hitTest(ev.x, ev.y)) {
+                    handleHudAction(surfaceBadgeBtn.actionId);
+                    handledHud = true;
+                }
                 if (!handledHud && totalBadgeBtn.hitTest(ev.x, ev.y)) {
                     handleHudAction(totalBadgeBtn.actionId);
+                    handledHud = true;
+                }
+                if (!handledHud && githubBtn.hitTest(ev.x, ev.y)) {
+                    handleHudAction(githubBtn.actionId);
                     handledHud = true;
                 }
                 if (!handledHud) {
@@ -1379,15 +1486,15 @@ struct AppState {
             }
         }
 
-        // 4. Top status bar (surface label + dice total readout)
-        const float fontSize = 12.5f;
-        const std::string surfaceText = activeThemeLabel + " (" + surfaceMaterialLabel(activeSurfaceMat) + ")";
-        const float surfW = std::min(static_cast<float>(winW) - 200.0f,
-                                     eatsbits::ui::glyph::getVectorTextWidth(fontSize, surfaceText) + 28.0f);
-        if (surfW > 90.0f) {
-            renderer.drawRoundedRect(14.0f, 14.0f, surfW, 32.0f, 8.0f, 0.04f, 0.08f, 0.06f, 0.74f);
-            renderer.drawRoundedRectOutline(14.0f, 14.0f, surfW, 32.0f, 8.0f, 0.78f, 0.86f, 0.80f, 0.16f, 1.0f);
-            eatsbits::ui::glyph::drawVectorText(renderer, 28.0f, 23.0f, fontSize, surfaceText, 0.90f, 0.94f, 0.91f, 0.96f);
+        // 4. Top status bar (clickable surface/table theme pill + dice total readout)
+        if (!surfaceBadgeBtn.disabled && surfaceBadgeBtn.w > 0.0f) {
+            renderer.drawRoundedRect(surfaceBadgeBtn.x, surfaceBadgeBtn.y, surfaceBadgeBtn.w, surfaceBadgeBtn.h, 8.0f,
+                                     0.04f, 0.08f, 0.06f, 0.74f);
+            renderer.drawRoundedRectOutline(surfaceBadgeBtn.x, surfaceBadgeBtn.y, surfaceBadgeBtn.w, surfaceBadgeBtn.h, 8.0f,
+                                            0.78f, 0.86f, 0.80f, 0.22f, 1.0f);
+            eatsbits::ui::glyph::drawVectorText(renderer, surfaceBadgeBtn.x + 14.0f, 23.0f,
+                                                surfaceBadgeBtn.fontSize, surfaceBadgeBtn.label,
+                                                0.90f, 0.94f, 0.91f, 0.96f);
         }
 
         if (totalBadgeBtn.active) {
@@ -1417,7 +1524,7 @@ struct AppState {
         // 4c. Floating glass die-type picker popover (D4, D6, D8, D10, D12, D20)
         drawDiePickerPopover();
 
-        // 5. Bottom touch-friendly HUD buttons (Motion, Roll, -, D6, +, Table)
+        // 5. Bottom touch-friendly HUD buttons (Motion, Roll, -, D6, +)
         for (const auto& btn : hudButtons) {
             if (btn.disabled) {
                 renderer.drawRoundedRect(btn.x, btn.y, btn.w, btn.h, 10.0f, 0.04f, 0.07f, 0.06f, 0.48f);
@@ -1439,6 +1546,18 @@ struct AppState {
             } else {
                 eatsbits::ui::glyph::drawVectorText(renderer, tx, ty, btn.fontSize, btn.label, 0.92f, 0.95f, 0.93f, 0.96f);
             }
+        }
+
+        // 5b. Bottom-right GitHub repo badge (pure batched vector geometry, desktop + web)
+        if (!githubBtn.disabled && githubBtn.w > 0.0f) {
+            renderer.drawRoundedRect(githubBtn.x, githubBtn.y, githubBtn.w, githubBtn.h, 10.0f,
+                                     0.04f, 0.08f, 0.06f, 0.76f);
+            renderer.drawRoundedRectOutline(githubBtn.x, githubBtn.y, githubBtn.w, githubBtn.h, 10.0f,
+                                            0.78f, 0.86f, 0.80f, 0.22f, 1.0f);
+            drawGithubMark(renderer,
+                           githubBtn.x + githubBtn.w * 0.5f,
+                           githubBtn.y + githubBtn.h * 0.5f,
+                           10.5f);
         }
 
         renderer.endFrame();
@@ -1531,6 +1650,11 @@ void throwdice_pointer_event(int type, uint32_t id, int kind, float x, float y, 
                   : (kind == 2) ? tabletop::input::PointerKind::Pen
                                 : tabletop::input::PointerKind::Mouse;
     if (type == 0) {
+        // Trigger external link synchronously inside DOM pointerdown gesture so browsers never block window.open()
+        if (g_app->githubBtn.hitTest(x, y)) {
+            g_app->handleHudAction(kActionOpenGithub);
+            return;
+        }
         g_app->touch.onPointerDown(id, pk, x, y, button);
     } else if (type == 1) {
         g_app->touch.onPointerMove(id, pk, x, y);

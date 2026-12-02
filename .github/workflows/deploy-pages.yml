@@ -51,6 +51,9 @@ jobs:
             cp build-web/throwdice_web.data _site/throwdice_web.data
           fi
           cp web/manifest.json _site/manifest.json
+          cp web/icon.svg _site/icon.svg
+          cp web/icon-192.png _site/icon-192.png
+          cp web/icon-512.png _site/icon-512.png
           touch _site/.nojekyll
           ls -lh _site
 

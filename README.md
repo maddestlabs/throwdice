@@ -2,6 +2,9 @@
 
 > **Tactile 3D Dice Tray & Mobile Motion Physics** — a focused C++20 / WebGPU / WebGL2 dice roller derived from TabletopEngine, featuring mobile accelerometer physics (iOS & Android web), direct touch drag-and-throw, procedural tabletop surfaces, and surface-modeled foley acoustics.
 
+Run  instantly in your browser:
+👉 **[Launch ThrowDice](https://maddestlabs.github.io/throwdice/)**
+
 ## Features
 - **3D Rigid-Body Dice Physics**: Multi-die collisions, surface-specific restitution/friction (Felt, Leather, Wood, Marble/Stone, Metal), and instant face-value readout.
 - **Continuous Mobile Accelerometer (iOS & Android Web)**:
@@ -36,7 +39,7 @@ You can also override startup settings via CLI flags:
   - Example: `?table=leather&variant=cognac&dice=4d6,1d20`
 
 ## Controls
-- **Touch / Mouse**: Drag & flick dice, tap bottom HUD buttons (`MOTION`, `ROLL`, `-`, `+`, `LIST`, `TABLE`) or the top-right `TOTAL` badge to toggle the live dice breakdown overlay.
+- **Touch / Mouse**: Drag & flick dice, tap bottom HUD buttons (`MOTION`, `ROLL`, `-`, die picker, `+`), tap the top-left table theme pill to cycle tables, tap the top-right `TOTAL` badge to toggle the live dice breakdown overlay, or tap the bottom-right GitHub icon to open the repository.
 - **Desktop Keyboard**: `SPACE` Roll All, `N` Add Die, `C` Reset Dice, `M` Toggle Motion, `L` / `TAB` Toggle Dice List Overlay, `T` Cycle Table, `O` Cycle Theme Variant, `F11` Fullscreen, `ESC` Quit.
 
 ## Building
