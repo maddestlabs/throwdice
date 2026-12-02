@@ -2421,7 +2421,13 @@ public:
         WGPUInstanceDescriptor instDesc{};
         instance_ = wgpuCreateInstance(&instDesc);
         surface_ = wgpuInstanceCreateSurface(instance_, &surfDesc);
-        surfaceFormat_ = WGPUTextureFormat_BGRA8Unorm;
+        const int prefersRgba = EM_ASM_INT({
+            if (typeof navigator !== 'undefined' && navigator.gpu && typeof navigator.gpu.getPreferredCanvasFormat === 'function') {
+                return navigator.gpu.getPreferredCanvasFormat() === 'rgba8unorm' ? 1 : 0;
+            }
+            return 0;
+        });
+        surfaceFormat_ = prefersRgba ? WGPUTextureFormat_RGBA8Unorm : WGPUTextureFormat_BGRA8Unorm;
 #else
         WGPUInstanceDescriptor instDesc{};
         instance_ = wgpuCreateInstance(&instDesc);

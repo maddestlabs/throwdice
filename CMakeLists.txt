@@ -117,7 +117,7 @@ if(EMSCRIPTEN)
         "-sUSE_GLFW=3"
         "-sALLOW_MEMORY_GROWTH=1"
         "-sINITIAL_MEMORY=67108864"
-        "-sEXPORTED_RUNTIME_METHODS=['ccall','cwrap']"
+        "-sEXPORTED_RUNTIME_METHODS=['ccall','cwrap','addRunDependency','removeRunDependency']"
         "--shell-file" "${CMAKE_CURRENT_SOURCE_DIR}/web/index.html"
         "--preload-file" "${CMAKE_CURRENT_SOURCE_DIR}/themes@themes"
     )

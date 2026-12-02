@@ -3,9 +3,11 @@
 <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
+    <meta name="mobile-web-app-capable" content="yes" />
     <meta name="apple-mobile-web-app-capable" content="yes" />
     <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
     <meta name="theme-color" content="#0b1812" />
+    <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect x='6' y='6' width='52' height='52' rx='12' fill='%23f5eed9' stroke='%23154c35' stroke-width='4'/%3E%3Ccircle cx='32' cy='32' r='8' fill='%23c22323'/%3E%3C/svg%3E" />
     <link rel="manifest" href="manifest.json" />
     <title>ThrowDice</title>
     <style>
@@ -111,6 +113,26 @@
         #status-toast.show {
             opacity: 1;
         }
+        #error-overlay {
+            position: fixed;
+            inset: 0;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            background: rgba(6, 14, 10, 0.88);
+            backdrop-filter: blur(8px);
+            -webkit-backdrop-filter: blur(8px);
+            z-index: 30;
+            padding: 20px;
+        }
+        #error-overlay.hidden {
+            display: none;
+        }
+        #error-detail {
+            font-size: 12px;
+            color: #f3b4b4;
+            word-break: break-word;
+        }
     </style>
 </head>
 <body>
@@ -125,12 +147,22 @@
         </div>
     </div>
 
+    <div id="error-overlay" class="hidden">
+        <div class="card">
+            <h1>WebGPU Unavailable</h1>
+            <p>ThrowDice requires a WebGPU-capable browser to render on the web.</p>
+            <p id="error-detail"></p>
+        </div>
+    </div>
+
     <div id="status-toast"></div>
 
     <script>
         (function () {
             const canvas = document.getElementById('canvas');
             const overlay = document.getElementById('motion-overlay');
+            const errorOverlay = document.getElementById('error-overlay');
+            const errorDetail = document.getElementById('error-detail');
             const btnEnable = document.getElementById('btn-enable-motion');
             const btnTouchOnly = document.getElementById('btn-touch-only');
             const toast = document.getElementById('status-toast');
@@ -139,6 +171,12 @@
             let motionActive = false;
             let motionListenerAttached = false;
             let toastTimer = null;
+            let webgpuInitError = null;
+
+            function showErrorOverlay(msg) {
+                if (errorDetail) errorDetail.textContent = msg || '';
+                if (errorOverlay) errorOverlay.classList.remove('hidden');
+            }
 
             const isAppleMobile = /iPad|iPhone|iPod/.test(navigator.userAgent) ||
                 (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
@@ -333,9 +371,55 @@
 
             window.addEventListener('resize', syncCanvasSize);
             window.addEventListener('orientationchange', () => setTimeout(syncCanvasSize, 120));
+            syncCanvasSize();
 
             window.Module = {
                 canvas: canvas,
+                preRun: [
+                    function () {
+                        if (typeof Module.addRunDependency === 'function') {
+                            Module.addRunDependency('webgpu-init');
+                        }
+                        (async () => {
+                            try {
+                                if (typeof navigator === 'undefined' || !navigator.gpu) {
+                                    webgpuInitError = 'navigator.gpu is not available in this browser context.';
+                                    console.warn('[WebGPU]', webgpuInitError);
+                                    return;
+                                }
+                                let adapter = await navigator.gpu.requestAdapter({ powerPreference: 'high-performance' });
+                                if (!adapter) {
+                                    adapter = await navigator.gpu.requestAdapter();
+                                }
+                                if (!adapter) {
+                                    webgpuInitError = 'No compatible WebGPU adapter was found.';
+                                    console.warn('[WebGPU]', webgpuInitError);
+                                    return;
+                                }
+                                const device = await adapter.requestDevice();
+                                Module['preinitializedWebGPUDevice'] = device;
+                                if (device && device.lost && typeof device.lost.then === 'function') {
+                                    device.lost.then((info) => {
+                                        console.error('[WebGPU] Device lost:', info && info.message ? info.message : info);
+                                    });
+                                }
+                            } catch (err) {
+                                webgpuInitError = (err && err.message) ? err.message : String(err);
+                                console.error('[WebGPU] Failed to preinitialize WebGPU device:', err);
+                            } finally {
+                                if (typeof Module.removeRunDependency === 'function') {
+                                    Module.removeRunDependency('webgpu-init');
+                                }
+                            }
+                        })();
+                    }
+                ],
+                printErr: function (text) {
+                    console.error(text);
+                    if (typeof text === 'string' && text.indexOf('Failed to initialize BatchRenderer2D') !== -1) {
+                        showErrorOverlay(webgpuInitError || 'Failed to initialize WebGPU renderer.');
+                    }
+                },
                 onRuntimeInitialized: function () {
                     wasmReady = true;
                     syncCanvasSize();
