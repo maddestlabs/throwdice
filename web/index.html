@@ -1,0 +1,355 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
+    <meta name="apple-mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+    <meta name="theme-color" content="#0b1812" />
+    <link rel="manifest" href="manifest.json" />
+    <title>ThrowDice</title>
+    <style>
+        * {
+            box-sizing: border-box;
+            -webkit-tap-highlight-color: transparent;
+            user-select: none;
+            -webkit-user-select: none;
+        }
+        html, body {
+            margin: 0;
+            padding: 0;
+            width: 100%;
+            height: 100%;
+            overflow: hidden;
+            background: #0b1812;
+            font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+            color: #eef5f0;
+            overscroll-behavior: none;
+        }
+        #canvas {
+            display: block;
+            width: 100vw;
+            height: 100dvh;
+            touch-action: none;
+            outline: none;
+        }
+        #motion-overlay {
+            position: fixed;
+            inset: 0;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            background: rgba(6, 14, 10, 0.72);
+            backdrop-filter: blur(8px);
+            -webkit-backdrop-filter: blur(8px);
+            z-index: 20;
+            transition: opacity 0.2s ease;
+        }
+        #motion-overlay.hidden {
+            opacity: 0;
+            pointer-events: none;
+        }
+        .card {
+            width: min(340px, 88vw);
+            padding: 24px 22px;
+            border-radius: 18px;
+            background: rgba(14, 28, 21, 0.92);
+            border: 1px solid rgba(170, 220, 190, 0.22);
+            box-shadow: 0 20px 50px rgba(0, 0, 0, 0.55);
+            text-align: center;
+        }
+        .card h1 {
+            margin: 0 0 8px;
+            font-size: 22px;
+            letter-spacing: 0.04em;
+        }
+        .card p {
+            margin: 0 0 18px;
+            font-size: 14px;
+            line-height: 1.45;
+            color: #b7cfc0;
+        }
+        .btn-primary {
+            width: 100%;
+            padding: 13px 16px;
+            border: 1px solid rgba(110, 235, 178, 0.5);
+            border-radius: 12px;
+            background: linear-gradient(180deg, #1f6b4b, #154c35);
+            color: #f3fff8;
+            font-size: 15px;
+            font-weight: 600;
+            cursor: pointer;
+            margin-bottom: 10px;
+        }
+        .btn-secondary {
+            width: 100%;
+            padding: 10px 14px;
+            border: 1px solid rgba(190, 215, 200, 0.2);
+            border-radius: 10px;
+            background: transparent;
+            color: #b7cfc0;
+            font-size: 13px;
+            cursor: pointer;
+        }
+        #status-toast {
+            position: fixed;
+            top: calc(env(safe-area-inset-top, 0px) + 54px);
+            left: 50%;
+            transform: translateX(-50%);
+            padding: 6px 14px;
+            border-radius: 999px;
+            background: rgba(10, 22, 16, 0.84);
+            border: 1px solid rgba(150, 220, 180, 0.25);
+            font-size: 12px;
+            color: #c9ead7;
+            z-index: 15;
+            opacity: 0;
+            pointer-events: none;
+            transition: opacity 0.25s ease;
+            white-space: nowrap;
+        }
+        #status-toast.show {
+            opacity: 1;
+        }
+    </style>
+</head>
+<body>
+    <canvas id="canvas" oncontextmenu="event.preventDefault()" tabindex="-1"></canvas>
+
+    <div id="motion-overlay" class="hidden">
+        <div class="card">
+            <h1>ThrowDice</h1>
+            <p>Tilt and shake your phone to roll the dice, or drag and flick them directly on the table.</p>
+            <button id="btn-enable-motion" class="btn-primary">Enable Motion &amp; Audio</button>
+            <button id="btn-touch-only" class="btn-secondary">Touch Only (No Motion)</button>
+        </div>
+    </div>
+
+    <div id="status-toast"></div>
+
+    <script>
+        (function () {
+            const canvas = document.getElementById('canvas');
+            const overlay = document.getElementById('motion-overlay');
+            const btnEnable = document.getElementById('btn-enable-motion');
+            const btnTouchOnly = document.getElementById('btn-touch-only');
+            const toast = document.getElementById('status-toast');
+
+            let wasmReady = false;
+            let motionActive = false;
+            let motionListenerAttached = false;
+            let toastTimer = null;
+
+            const isAppleMobile = /iPad|iPhone|iPod/.test(navigator.userAgent) ||
+                (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+            const needsIOSPermission = typeof DeviceMotionEvent !== 'undefined' &&
+                typeof DeviceMotionEvent.requestPermission === 'function';
+
+            function showToast(msg) {
+                toast.textContent = msg;
+                toast.classList.add('show');
+                clearTimeout(toastTimer);
+                toastTimer = setTimeout(() => toast.classList.remove('show'), 2400);
+            }
+
+            function getScreenAngle() {
+                if (screen.orientation && typeof screen.orientation.angle === 'number') {
+                    return screen.orientation.angle;
+                }
+                if (typeof window.orientation === 'number') {
+                    return window.orientation;
+                }
+                return 0;
+            }
+
+            // Remap device-frame (+X right, +Y up, +Z out) to tabletop screen-frame (+X right, +Y down, +Z out)
+            function remapToTabletop(dx, dy, dz) {
+                const angle = ((getScreenAngle() % 360) + 360) % 360;
+                if (angle === 90) {
+                    return [-dy, -dx, dz];
+                } else if (angle === 270) {
+                    return [dy, dx, dz];
+                } else if (angle === 180) {
+                    return [-dx, dy, dz];
+                }
+                return [dx, -dy, dz];
+            }
+
+            function onDeviceMotion(ev) {
+                if (!wasmReady || !motionActive || !Module._throwdice_set_accelerometer) return;
+
+                const ag = ev.accelerationIncludingGravity;
+                const la = ev.acceleration;
+
+                let gx = 0, gy = 0, gz = -9.81;
+                if (ag && ag.x != null && ag.y != null && ag.z != null) {
+                    // iOS Safari reports gravity-aligned signs; W3C/Android reports proper acceleration (negated)
+                    const sign = isAppleMobile ? 1.0 : -1.0;
+                    const mappedG = remapToTabletop(ag.x * sign, ag.y * sign, ag.z * sign);
+                    gx = mappedG[0];
+                    gy = mappedG[1];
+                    gz = mappedG[2];
+                }
+
+                let ax = 0, ay = 0, az = 0;
+                if (la && la.x != null && la.y != null && la.z != null) {
+                    // Inertial force on dice opposes phone acceleration
+                    const sign = isAppleMobile ? 1.0 : -1.0;
+                    const mappedA = remapToTabletop(la.x * sign, la.y * sign, la.z * sign);
+                    ax = mappedA[0];
+                    ay = mappedA[1];
+                    az = mappedA[2];
+                }
+
+                Module._throwdice_set_accelerometer(gx, gy, gz, ax, ay, az);
+            }
+
+            function attachMotionListener() {
+                if (!motionListenerAttached) {
+                    window.addEventListener('devicemotion', onDeviceMotion, { passive: true });
+                    motionListenerAttached = true;
+                }
+                motionActive = true;
+                if (wasmReady && Module._throwdice_set_motion_enabled) {
+                    Module._throwdice_set_motion_enabled(1);
+                }
+            }
+
+            async function requestMotionAccess() {
+                if (!window.isSecureContext && location.hostname !== 'localhost') {
+                    showToast('HTTPS required for accelerometer on mobile');
+                    return false;
+                }
+                if (needsIOSPermission) {
+                    try {
+                        const res = await DeviceMotionEvent.requestPermission();
+                        if (res === 'granted') {
+                            attachMotionListener();
+                            showToast('Motion enabled — tilt or shake to roll');
+                            return true;
+                        }
+                        showToast('Motion permission denied');
+                        return false;
+                    } catch (err) {
+                        console.warn('[ThrowDice] DeviceMotion permission error:', err);
+                        showToast('Tap Enable Motion to grant sensor access');
+                        return false;
+                    }
+                } else if (typeof DeviceMotionEvent !== 'undefined') {
+                    attachMotionListener();
+                    showToast('Motion enabled — tilt or shake to roll');
+                    return true;
+                }
+                return false;
+            }
+
+            // Sync hook called from C++ when the in-canvas MOTION: ON/OFF button is tapped
+            window.ThrowDiceMotion = {
+                onCppMotionToggled: function (enabled) {
+                    if (enabled) {
+                        if (!motionListenerAttached && needsIOSPermission) {
+                            // Show overlay so iOS gets a clean DOM button gesture for requestPermission()
+                            overlay.classList.remove('hidden');
+                        } else {
+                            attachMotionListener();
+                            showToast('Motion ON');
+                        }
+                    } else {
+                        motionActive = false;
+                        showToast('Motion OFF');
+                    }
+                }
+            };
+
+            btnEnable.addEventListener('click', async () => {
+                overlay.classList.add('hidden');
+                const ok = await requestMotionAccess();
+                if (!ok && wasmReady && Module._throwdice_set_motion_enabled) {
+                    motionActive = false;
+                    Module._throwdice_set_motion_enabled(0);
+                }
+            });
+
+            btnTouchOnly.addEventListener('click', () => {
+                overlay.classList.add('hidden');
+                motionActive = false;
+                if (wasmReady && Module._throwdice_set_motion_enabled) {
+                    Module._throwdice_set_motion_enabled(0);
+                }
+                showToast('Touch mode — tap MOTION to enable sensors');
+            });
+
+            // Multi-touch PointerEvent bridge -> C++ MultiTouchManager
+            function pointerKindCode(pointerType) {
+                if (pointerType === 'touch') return 1;
+                if (pointerType === 'pen') return 2;
+                return 0;
+            }
+
+            function forwardPointer(typeCode, ev) {
+                if (!wasmReady || !Module._throwdice_pointer_event) return;
+                const rect = canvas.getBoundingClientRect();
+                const x = ev.clientX - rect.left;
+                const y = ev.clientY - rect.top;
+                Module._throwdice_pointer_event(typeCode, ev.pointerId >>> 0, pointerKindCode(ev.pointerType), x, y, ev.button | 0);
+            }
+
+            canvas.addEventListener('pointerdown', (ev) => {
+                ev.preventDefault();
+                try { canvas.setPointerCapture(ev.pointerId); } catch (_) {}
+                forwardPointer(0, ev);
+            }, { passive: false });
+
+            canvas.addEventListener('pointermove', (ev) => {
+                if (ev.buttons === 0 && ev.pointerType === 'mouse') return;
+                ev.preventDefault();
+                forwardPointer(1, ev);
+            }, { passive: false });
+
+            canvas.addEventListener('pointerup', (ev) => {
+                ev.preventDefault();
+                forwardPointer(2, ev);
+            }, { passive: false });
+
+            canvas.addEventListener('pointercancel', (ev) => {
+                ev.preventDefault();
+                forwardPointer(3, ev);
+            }, { passive: false });
+
+            function syncCanvasSize() {
+                const dpr = Math.min(window.devicePixelRatio || 1, 2.5);
+                const cssW = Math.max(1, Math.round(window.innerWidth));
+                const cssH = Math.max(1, Math.round(window.innerHeight));
+                const fbW = Math.max(1, Math.round(cssW * dpr));
+                const fbH = Math.max(1, Math.round(cssH * dpr));
+                if (canvas.width !== fbW || canvas.height !== fbH) {
+                    canvas.width = fbW;
+                    canvas.height = fbH;
+                }
+                if (wasmReady && Module._throwdice_resize) {
+                    Module._throwdice_resize(cssW, cssH, fbW, fbH);
+                }
+            }
+
+            window.addEventListener('resize', syncCanvasSize);
+            window.addEventListener('orientationchange', () => setTimeout(syncCanvasSize, 120));
+
+            window.Module = {
+                canvas: canvas,
+                onRuntimeInitialized: function () {
+                    wasmReady = true;
+                    syncCanvasSize();
+                    if (needsIOSPermission) {
+                        // iOS requires a user tap before DeviceMotionEvent.requestPermission()
+                        overlay.classList.remove('hidden');
+                    } else if (typeof DeviceMotionEvent !== 'undefined' && 'ontouchstart' in window) {
+                        // Android Chrome: attach continuous accelerometer immediately
+                        attachMotionListener();
+                    }
+                }
+            };
+        })();
+    </script>
+    {{{ SCRIPT }}}
+</body>
+</html>

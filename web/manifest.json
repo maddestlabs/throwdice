@@ -1,0 +1,10 @@
+{
+  "name": "ThrowDice",
+  "short_name": "ThrowDice",
+  "description": "Tactile 3D dice tray with continuous mobile accelerometer and touch physics.",
+  "start_url": "./throwdice_web.html",
+  "display": "standalone",
+  "background_color": "#0b1812",
+  "theme_color": "#0b1812",
+  "orientation": "any"
+}
