@@ -389,6 +389,10 @@ struct AppState {
     uint32_t winH{720};
     int fbW{1280};
     int fbH{720};
+    float safeTop{0.0f};
+    float safeRight{0.0f};
+    float safeBottom{0.0f};
+    float safeLeft{0.0f};
 
     size_t currentThemeIdx{0};
     size_t currentOptionIdx{0};
@@ -767,6 +771,13 @@ struct AppState {
         tableLight.y = static_cast<float>(winH) * 0.22f;
     }
 
+    void setSafeAreaInsets(float top, float right, float bottom, float left) noexcept {
+        safeTop = std::max(0.0f, top);
+        safeRight = std::max(0.0f, right);
+        safeBottom = std::max(0.0f, bottom);
+        safeLeft = std::max(0.0f, left);
+    }
+
     void layoutHudButtons() {
         hudButtons.clear();
         const bool compact = (winW < 540);
@@ -777,7 +788,10 @@ struct AppState {
         const float symbolFontSize = 17.0f;
         const float minTextBtnW = compact ? 50.0f : 62.0f;
         const float stepperBtnW = compact ? 38.0f : 42.0f;
-        const float y = static_cast<float>(winH) - btnH - 18.0f;
+        const float marginLeft = 14.0f + safeLeft;
+        const float marginRight = 14.0f + safeRight;
+        const float topY = 14.0f + safeTop;
+        const float y = static_cast<float>(winH) - btnH - 18.0f - safeBottom;
 
         const size_t dieCount = diceWorld.dice().size();
         const std::string motionLabel = compact
@@ -815,7 +829,7 @@ struct AppState {
 
         // Bottom-right GitHub repo icon button aligned with the bottom HUD baseline
         const float ghSize = btnH;
-        const float ghX = std::max(10.0f, static_cast<float>(winW) - ghSize - 14.0f);
+        const float ghX = std::max(10.0f + safeLeft, static_cast<float>(winW) - ghSize - marginRight);
         githubBtn = HudButton{
             ghX, y, ghSize, ghSize,
             "", false, false, fontSize, kActionOpenGithub
@@ -826,7 +840,7 @@ struct AppState {
         if (curX + totalW > maxHudRight) {
             curX = maxHudRight - totalW;
         }
-        curX = std::max(10.0f, curX);
+        curX = std::max(10.0f + safeLeft, curX);
         float pickerAnchorCx = static_cast<float>(winW) * 0.5f;
         for (size_t i = 0; i < specs.size(); ++i) {
             hudButtons.push_back(HudButton{
@@ -852,8 +866,8 @@ struct AppState {
         pickerPanelW = pPadX * 2.0f + pBtnW * static_cast<float>(nTypes) + pGap * static_cast<float>(nTypes - 1);
         pickerPanelH = pPadY * 2.0f + pBtnH;
         pickerPanelX = std::clamp(pickerAnchorCx - pickerPanelW * 0.5f,
-                                  10.0f,
-                                  std::max(10.0f, static_cast<float>(winW) - pickerPanelW - 10.0f));
+                                  10.0f + safeLeft,
+                                  std::max(10.0f + safeLeft, static_cast<float>(winW) - pickerPanelW - 10.0f - safeRight));
         pickerPanelY = y - pickerPanelH - 10.0f;
 
         float px = pickerPanelX + pPadX;
@@ -877,20 +891,20 @@ struct AppState {
             : "ROLLING...";
         const float badgeTextW = eatsbits::ui::glyph::getVectorTextWidth(fontSize, diceStatus);
         const float badgeW = std::max(128.0f, badgeTextW + 28.0f);
-        const float badgeX = static_cast<float>(winW) - badgeW - 14.0f;
+        const float badgeX = static_cast<float>(winW) - badgeW - marginRight;
         totalBadgeBtn = HudButton{
-            badgeX, 14.0f, badgeW, 32.0f,
+            badgeX, topY, badgeW, 32.0f,
             diceStatus, showDiceOverlay, false, fontSize, kActionToggleOverlay
         };
 
         // Top-left table theme pill acts as a tap/click target to cycle through tables
         const std::string surfaceText = activeThemeLabel + " (" + surfaceMaterialLabel(activeSurfaceMat) + ")";
-        const float maxSurfW = std::max(0.0f, badgeX - 24.0f);
+        const float maxSurfW = std::max(0.0f, badgeX - marginLeft - 10.0f);
         const float surfW = std::min(maxSurfW,
                                      eatsbits::ui::glyph::getVectorTextWidth(fontSize, surfaceText) + 28.0f);
         const bool showSurfacePill = (surfW > 90.0f);
         surfaceBadgeBtn = HudButton{
-            14.0f, 14.0f, showSurfacePill ? surfW : 0.0f, showSurfacePill ? 32.0f : 0.0f,
+            marginLeft, topY, showSurfacePill ? surfW : 0.0f, showSurfacePill ? 32.0f : 0.0f,
             surfaceText, false, !showSurfacePill, fontSize, kActionNextTable
         };
     }
@@ -916,8 +930,8 @@ struct AppState {
 
         const float panelW = padX * 2.0f + cellW * static_cast<float>(cols) + (cols > 1 ? colGap : 0.0f);
         const float panelH = padY * 2.0f + headerH + static_cast<float>(rows) * rowH + footerH;
-        const float panelX = std::max(14.0f, static_cast<float>(winW) - panelW - 14.0f);
-        const float panelY = 54.0f + slideY;
+        const float panelX = std::max(14.0f + safeLeft, static_cast<float>(winW) - panelW - 14.0f - safeRight);
+        const float panelY = totalBadgeBtn.y + totalBadgeBtn.h + 8.0f + slideY;
 
         // Semi-transparent glass panel
         renderer.drawRoundedRect(panelX, panelY, panelW, panelH, 12.0f, 0.04f, 0.08f, 0.06f, 0.76f * a);
@@ -1492,7 +1506,8 @@ struct AppState {
                                      0.04f, 0.08f, 0.06f, 0.74f);
             renderer.drawRoundedRectOutline(surfaceBadgeBtn.x, surfaceBadgeBtn.y, surfaceBadgeBtn.w, surfaceBadgeBtn.h, 8.0f,
                                             0.78f, 0.86f, 0.80f, 0.22f, 1.0f);
-            eatsbits::ui::glyph::drawVectorText(renderer, surfaceBadgeBtn.x + 14.0f, 23.0f,
+            const float surfTextY = surfaceBadgeBtn.y + (surfaceBadgeBtn.h - surfaceBadgeBtn.fontSize) * 0.5f - 1.0f;
+            eatsbits::ui::glyph::drawVectorText(renderer, surfaceBadgeBtn.x + 14.0f, surfTextY,
                                                 surfaceBadgeBtn.fontSize, surfaceBadgeBtn.label,
                                                 0.90f, 0.94f, 0.91f, 0.96f);
         }
@@ -1510,11 +1525,12 @@ struct AppState {
         }
         const float badgeTextW = eatsbits::ui::glyph::getVectorTextWidth(totalBadgeBtn.fontSize, totalBadgeBtn.label);
         const float badgeTx = totalBadgeBtn.x + (totalBadgeBtn.w - badgeTextW) * 0.5f;
+        const float badgeTy = totalBadgeBtn.y + (totalBadgeBtn.h - totalBadgeBtn.fontSize) * 0.5f - 1.0f;
         if (diceWorld.allSettled()) {
-            eatsbits::ui::glyph::drawVectorText(renderer, badgeTx, 23.0f, totalBadgeBtn.fontSize, totalBadgeBtn.label,
+            eatsbits::ui::glyph::drawVectorText(renderer, badgeTx, badgeTy, totalBadgeBtn.fontSize, totalBadgeBtn.label,
                                                 0.45f, 0.94f, 0.72f, 0.98f);
         } else {
-            eatsbits::ui::glyph::drawVectorText(renderer, badgeTx, 23.0f, totalBadgeBtn.fontSize, totalBadgeBtn.label,
+            eatsbits::ui::glyph::drawVectorText(renderer, badgeTx, badgeTy, totalBadgeBtn.fontSize, totalBadgeBtn.label,
                                                 0.96f, 0.82f, 0.42f, 0.98f);
         }
 
@@ -1644,6 +1660,13 @@ void throwdice_resize(int cssW, int cssH, int fbW, int fbH) {
 }
 
 EMSCRIPTEN_KEEPALIVE
+void throwdice_set_safe_area(float top, float right, float bottom, float left) {
+    if (g_app) {
+        g_app->setSafeAreaInsets(top, right, bottom, left);
+    }
+}
+
+EMSCRIPTEN_KEEPALIVE
 void throwdice_pointer_event(int type, uint32_t id, int kind, float x, float y, int button) {
     if (!g_app) return;
     const auto pk = (kind == 1) ? tabletop::input::PointerKind::Touch
@@ -1712,6 +1735,28 @@ int main(int argc, char** argv) {
         g_app->winW = static_cast<uint32_t>(cssW);
         g_app->winH = static_cast<uint32_t>(cssH);
     }
+    const double initSafeTop = EM_ASM_DOUBLE({
+        if (typeof getComputedStyle === 'undefined' || typeof document === 'undefined') return 0.0;
+        return parseFloat(getComputedStyle(document.documentElement).getPropertyValue('--sat')) || 0.0;
+    });
+    const double initSafeRight = EM_ASM_DOUBLE({
+        if (typeof getComputedStyle === 'undefined' || typeof document === 'undefined') return 0.0;
+        return parseFloat(getComputedStyle(document.documentElement).getPropertyValue('--sar')) || 0.0;
+    });
+    const double initSafeBottom = EM_ASM_DOUBLE({
+        if (typeof getComputedStyle === 'undefined' || typeof document === 'undefined') return 0.0;
+        return parseFloat(getComputedStyle(document.documentElement).getPropertyValue('--sab')) || 0.0;
+    });
+    const double initSafeLeft = EM_ASM_DOUBLE({
+        if (typeof getComputedStyle === 'undefined' || typeof document === 'undefined') return 0.0;
+        return parseFloat(getComputedStyle(document.documentElement).getPropertyValue('--sal')) || 0.0;
+    });
+    g_app->setSafeAreaInsets(
+        static_cast<float>(initSafeTop),
+        static_cast<float>(initSafeRight),
+        static_cast<float>(initSafeBottom),
+        static_cast<float>(initSafeLeft)
+    );
 #endif
 
     g_app->window = glfwCreateWindow(static_cast<int>(g_app->winW), static_cast<int>(g_app->winH),

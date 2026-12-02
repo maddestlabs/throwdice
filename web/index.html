@@ -13,22 +13,41 @@
     <link rel="manifest" href="manifest.json" />
     <title>ThrowDice</title>
     <style>
+        :root {
+            --sat: env(safe-area-inset-top, 0px);
+            --sab: env(safe-area-inset-bottom, 0px);
+            --sal: env(safe-area-inset-left, 0px);
+            --sar: env(safe-area-inset-right, 0px);
+        }
         * {
             box-sizing: border-box;
             -webkit-tap-highlight-color: transparent;
             user-select: none;
             -webkit-user-select: none;
         }
-        html, body {
+        html {
             margin: 0;
             padding: 0;
             width: 100%;
-            height: 100%;
+            height: 100vh;
+            overflow: hidden;
+            background: #0b1812;
+        }
+        body {
+            position: fixed;
+            inset: 0;
+            margin: 0;
+            padding: 0;
             overflow: hidden;
             background: #0b1812;
             font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
             color: #eef5f0;
             overscroll-behavior: none;
+        }
+        #canvas-container {
+            position: fixed;
+            inset: 0;
+            overflow: hidden;
         }
         #canvas {
             position: fixed;
@@ -36,8 +55,8 @@
             left: 50%;
             transform: translate(-50%, -50%);
             display: block;
-            width: 100vw;
-            height: 100dvh;
+            width: 100%;
+            height: 100%;
             touch-action: none;
             outline: none;
         }
@@ -142,7 +161,9 @@
     </style>
 </head>
 <body>
-    <canvas id="canvas" oncontextmenu="event.preventDefault()" tabindex="-1"></canvas>
+    <div id="canvas-container">
+        <canvas id="canvas" oncontextmenu="event.preventDefault()" tabindex="-1"></canvas>
+    </div>
 
     <div id="motion-overlay" class="hidden">
         <div class="card">
@@ -165,6 +186,7 @@
 
     <script>
         (function () {
+            const canvasContainer = document.getElementById('canvas-container');
             const canvas = document.getElementById('canvas');
             const overlay = document.getElementById('motion-overlay');
             const errorOverlay = document.getElementById('error-overlay');
@@ -196,6 +218,25 @@
 
             let virtualRotateDeg = 0;
             let lastSentResizeKey = '';
+            let lastSentSafeAreaKey = '';
+
+            function readSafeAreaInsets() {
+                if (typeof getComputedStyle === 'undefined' || typeof document === 'undefined') {
+                    return [0, 0, 0, 0];
+                }
+                const cs = getComputedStyle(document.documentElement);
+                const sat = parseFloat(cs.getPropertyValue('--sat')) || 0;
+                const sar = parseFloat(cs.getPropertyValue('--sar')) || 0;
+                const sab = parseFloat(cs.getPropertyValue('--sab')) || 0;
+                const sal = parseFloat(cs.getPropertyValue('--sal')) || 0;
+                if (virtualRotateDeg === -90) {
+                    return [sal, sat, sar, sab];
+                }
+                if (virtualRotateDeg === 90) {
+                    return [sar, sab, sal, sat];
+                }
+                return [sat, sar, sab, sal];
+            }
 
             function tryLockNativeOrientation() {
                 if (!shouldLockPortrait) return;
@@ -471,8 +512,12 @@
 
             function syncCanvasSize() {
                 const dpr = Math.min(window.devicePixelRatio || 1, 2.5);
-                const rawW = Math.max(1, Math.round(window.innerWidth));
-                const rawH = Math.max(1, Math.round(window.innerHeight));
+                const cw = (canvasContainer && canvasContainer.clientWidth > 0) ? canvasContainer.clientWidth : 0;
+                const ch = (canvasContainer && canvasContainer.clientHeight > 0) ? canvasContainer.clientHeight : 0;
+                const iw = window.innerWidth || 0;
+                const ih = window.innerHeight || 0;
+                const rawW = Math.max(1, Math.round(Math.max(cw, iw)));
+                const rawH = Math.max(1, Math.round(Math.max(ch, ih)));
 
                 let cssW = rawW;
                 let cssH = rawH;
@@ -497,6 +542,14 @@
                     canvas.width = fbW;
                     canvas.height = fbH;
                 }
+                if (wasmReady && Module._throwdice_set_safe_area) {
+                    const insets = readSafeAreaInsets();
+                    const safeKey = insets.map((v) => Math.round(v * 10)).join(',');
+                    if (safeKey !== lastSentSafeAreaKey) {
+                        lastSentSafeAreaKey = safeKey;
+                        Module._throwdice_set_safe_area(insets[0], insets[1], insets[2], insets[3]);
+                    }
+                }
                 if (wasmReady && Module._throwdice_resize) {
                     const resizeKey = cssW + 'x' + cssH + '@' + fbW + 'x' + fbH;
                     if (resizeKey !== lastSentResizeKey) {
@@ -506,15 +559,23 @@
                 }
             }
 
+            if (typeof ResizeObserver !== 'undefined' && canvasContainer) {
+                new ResizeObserver(syncCanvasSize).observe(canvasContainer);
+            }
             window.addEventListener('resize', syncCanvasSize);
+            if (window.visualViewport) {
+                window.visualViewport.addEventListener('resize', syncCanvasSize);
+            }
             window.addEventListener('orientationchange', () => {
                 syncCanvasSize();
                 setTimeout(syncCanvasSize, 120);
+                setTimeout(syncCanvasSize, 350);
             });
             if (screen.orientation && typeof screen.orientation.addEventListener === 'function') {
                 screen.orientation.addEventListener('change', () => {
                     syncCanvasSize();
                     setTimeout(syncCanvasSize, 120);
+                    setTimeout(syncCanvasSize, 350);
                 });
             }
             syncCanvasSize();
