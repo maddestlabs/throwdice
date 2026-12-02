@@ -4,17 +4,24 @@
 .EXAMPLE
     .\build_web.ps1 -Backend WebGPU
     .\build_web.ps1 -Backend WebGL2
+    .\build_web.ps1 -Backend WebGPU -Port 8080
+    .\build_web.ps1 -NoServe
 #>
 
 [CmdletBinding()]
 param (
     [switch]$Clean,
     [ValidateSet("WebGPU", "WebGL2")]
-    [string]$Backend = "WebGPU"
+    [string]$Backend = "WebGPU",
+    [int]$Port = 8080,
+    [switch]$NoServe,
+    [switch]$NoLaunch
 )
 
 $ErrorActionPreference = "Stop"
 Set-Location $PSScriptRoot
+
+$buildTimer = [System.Diagnostics.Stopwatch]::StartNew()
 
 if (-not (Get-Command emcmake -ErrorAction SilentlyContinue)) {
     $emsdkCandidatePaths = @(
@@ -103,6 +110,84 @@ if ($LASTEXITCODE -ne 0) { throw "Emscripten build failed." }
 # Copy PWA manifest alongside generated HTML/WASM
 Copy-Item -Path (Join-Path $PSScriptRoot "web\manifest.json") -Destination (Join-Path $PSScriptRoot "$outDir\manifest.json") -Force
 
-Write-Host "[ThrowDice Web] Built successfully in $outDir\" -ForegroundColor Green
+$buildTimer.Stop()
+$elapsed = $buildTimer.Elapsed
+$formattedTime = "{0:D2}m {1:D2}.{2:D3}s" -f $elapsed.Minutes, $elapsed.Seconds, $elapsed.Milliseconds
+$totalSec = [Math]::Round($elapsed.TotalSeconds, 2)
+
+Write-Host ""
+Write-Host ("[ThrowDice Web] Built successfully in {0} ({1}s) -> {2}\" -f $formattedTime, $totalSec, $outDir) -ForegroundColor Green
+
+# Report full binary and required web bundle file sizes
+$requiredFiles = @(
+    @{ Name = "throwdice_web.wasm"; Role = "WASM Binary" },
+    @{ Name = "throwdice_web.js";   Role = "JS Loader / Runtime" },
+    @{ Name = "throwdice_web.data"; Role = "Preloaded Assets (themes)" },
+    @{ Name = "throwdice_web.html"; Role = "HTML Shell" },
+    @{ Name = "manifest.json";      Role = "PWA Manifest" }
+)
+
+Write-Host "------------------------------------------------------------------------------------------" -ForegroundColor DarkGray
+Write-Host ("  {0,-22} {1,12} {2,10}   {3}" -f "File", "Size (KB)", "Size (MB)", "Role") -ForegroundColor Cyan
+Write-Host "------------------------------------------------------------------------------------------" -ForegroundColor DarkGray
+
+[long]$totalBytes = 0
+foreach ($entry in $requiredFiles) {
+    $fullPath = Join-Path (Join-Path $PSScriptRoot $outDir) $entry.Name
+    if (Test-Path $fullPath) {
+        $bytes = (Get-Item $fullPath).Length
+        $totalBytes += $bytes
+        $kb = "{0:N1} KB" -f ($bytes / 1KB)
+        $mb = "{0:N2} MB" -f ($bytes / 1MB)
+        Write-Host ("  {0,-22} {1,12} {2,10}   {3}" -f $entry.Name, $kb, $mb, $entry.Role) -ForegroundColor White
+    }
+}
+
+Write-Host "------------------------------------------------------------------------------------------" -ForegroundColor DarkGray
+$totalKb = "{0:N1} KB" -f ($totalBytes / 1KB)
+$totalMb = "{0:N2} MB" -f ($totalBytes / 1MB)
+Write-Host ("  {0,-22} {1,12} {2,10}   {3}" -f "TOTAL WEB BUNDLE", $totalKb, $totalMb, "All required deploy files") -ForegroundColor Green
+Write-Host "------------------------------------------------------------------------------------------" -ForegroundColor DarkGray
 Write-Host "  Note: iOS Safari requires HTTPS for DeviceMotionEvent (accelerometer)." -ForegroundColor Yellow
 Write-Host "  Serve $outDir\ over HTTPS to test accelerometer on iPhone/iPad." -ForegroundColor Yellow
+Write-Host ""
+
+if ($NoServe -or $NoLaunch) {
+    Write-Host "[ThrowDice Web] -NoServe / -NoLaunch specified; skipping local server launch." -ForegroundColor Gray
+    exit 0
+}
+
+# Pick an available port starting from $Port so a fresh server always starts cleanly
+$selectedPort = $Port
+for ($try = 0; $try -lt 20; $try++) {
+    $listener = $null
+    try {
+        $listener = [System.Net.Sockets.TcpListener]::new([System.Net.IPAddress]::Loopback, $selectedPort)
+        $listener.Start()
+        $listener.Stop()
+        break
+    } catch {
+        if ($listener) { try { $listener.Stop() } catch {} }
+        $selectedPort++
+    }
+}
+
+$serveDir = Join-Path $PSScriptRoot $outDir
+$appUrl = "http://localhost:$selectedPort/throwdice_web.html"
+
+$pythonCmd = Get-Command python -ErrorAction SilentlyContinue
+if (-not $pythonCmd) { $pythonCmd = Get-Command python3 -ErrorAction SilentlyContinue }
+if (-not $pythonCmd) { $pythonCmd = Get-Command py -ErrorAction SilentlyContinue }
+
+if ($pythonCmd) {
+    Write-Host ("[ThrowDice Web] Starting local HTTP server in new window on http://localhost:{0}/ ..." -f $selectedPort) -ForegroundColor Cyan
+    Start-Process -FilePath $pythonCmd.Source `
+        -ArgumentList @("-m", "http.server", "$selectedPort", "--directory", $serveDir) `
+        -WorkingDirectory $serveDir
+} else {
+    throw "Python was not found in PATH to launch the local HTTP server. Serve '$serveDir' manually or install Python."
+}
+
+Start-Sleep -Milliseconds 500
+Write-Host ("[ThrowDice Web] Launching app in browser: {0}" -f $appUrl) -ForegroundColor Green
+Start-Process $appUrl
