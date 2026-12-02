@@ -8,6 +8,7 @@ namespace tabletop::physics {
 namespace {
 
 constexpr float kRenderCamZ = 1450.0f;
+constexpr float kPi = 3.14159265358979323846f;
 
 struct FrustumWall {
     Vec3 normal;
@@ -118,25 +119,367 @@ Vec3 rotateVec(const Quat& q, const Vec3& v) noexcept {
     return v + t * q.w + cross(u, t);
 }
 
+const char* dieTypeLabel(DieType type) noexcept {
+    switch (type) {
+        case DieType::D4:  return "d4";
+        case DieType::D6:  return "d6";
+        case DieType::D8:  return "d8";
+        case DieType::D10: return "d10";
+        case DieType::D12: return "d12";
+        case DieType::D20: return "d20";
+        default:           return "d6";
+    }
+}
+
+int dieTypeSides(DieType type) noexcept {
+    switch (type) {
+        case DieType::D4:  return 4;
+        case DieType::D6:  return 6;
+        case DieType::D8:  return 8;
+        case DieType::D10: return 10;
+        case DieType::D12: return 12;
+        case DieType::D20: return 20;
+        default:           return 6;
+    }
+}
+
+namespace {
+
+PolyhedronFace makeFaceFromNormal(const std::vector<Vec3>& verts,
+                                  const Vec3& rawNormal,
+                                  int value,
+                                  float tol = 0.04f,
+                                  const Vec3* preferredUpPt = nullptr) {
+    PolyhedronFace f{};
+    f.normal = normalize(rawNormal);
+    f.value = value;
+
+    float maxDot = -1e9f;
+    for (const auto& v : verts) {
+        maxDot = std::max(maxDot, dot(v, f.normal));
+    }
+
+    std::vector<uint8_t> idxs;
+    Vec3 center{0.0f, 0.0f, 0.0f};
+    for (size_t i = 0; i < verts.size(); ++i) {
+        if (dot(verts[i], f.normal) >= maxDot - tol) {
+            idxs.push_back(static_cast<uint8_t>(i));
+            center += verts[i];
+        }
+    }
+    if (!idxs.empty()) {
+        center *= (1.0f / static_cast<float>(idxs.size()));
+    }
+    f.center = center;
+
+    // Build orthonormal tangent basis (uAxis right, vAxis down, cross(u, v) == normal)
+    Vec3 refUp{0.0f, 0.0f, 0.0f};
+    if (preferredUpPt) {
+        refUp = *preferredUpPt - center;
+    } else if (!idxs.empty()) {
+        refUp = verts[idxs[0]] - center;
+    }
+    // Project refUp onto face plane
+    refUp = refUp - f.normal * dot(refUp, f.normal);
+    if (length(refUp) < 1e-4f) {
+        const Vec3 fallback = (std::abs(f.normal.y) < 0.9f) ? Vec3{0.0f, -1.0f, 0.0f} : Vec3{1.0f, 0.0f, 0.0f};
+        refUp = fallback - f.normal * dot(fallback, f.normal);
+    }
+    // -vAxis points toward refUp so digits stand upright toward that vertex/pole
+    f.vAxis = normalize(-refUp);
+    f.uAxis = normalize(cross(f.vAxis, f.normal));
+    // Re-orthogonalize vAxis = cross(normal, uAxis) so cross(uAxis, vAxis) == normal
+    f.vAxis = normalize(cross(f.normal, f.uAxis));
+
+    std::sort(idxs.begin(), idxs.end(), [&](uint8_t a, uint8_t b) {
+        const Vec3 da = verts[a] - center;
+        const Vec3 db = verts[b] - center;
+        const float angA = std::atan2(dot(da, f.vAxis), dot(da, f.uAxis));
+        const float angB = std::atan2(dot(db, f.vAxis), dot(db, f.uAxis));
+        return angA < angB;
+    });
+    f.vertexIndices = std::move(idxs);
+    return f;
+}
+
+PolyhedronDef buildD4() {
+    PolyhedronDef def{};
+    def.type = DieType::D4;
+    constexpr float s = 0.96f;
+    def.vertices = {
+        { s,  s,  s}, // 0 -> value 1
+        { s, -s, -s}, // 1 -> value 2
+        {-s,  s, -s}, // 2 -> value 3
+        {-s, -s,  s}  // 3 -> value 4
+    };
+    def.restHeight = s / std::sqrt(3.0f);
+    def.boundRadius = 1.05f;
+    def.inertiaFactor = 0.74f;
+    def.settleDotThreshold = 0.72f;
+    def.readFromBottomFace = true;
+
+    for (int opp = 0; opp < 4; ++opp) {
+        const Vec3 n = normalize(-def.vertices[static_cast<size_t>(opp)]);
+        PolyhedronFace f = makeFaceFromNormal(def.vertices, n, opp + 1, 0.05f);
+        for (size_t i = 0; i < 3 && i < f.vertexIndices.size(); ++i) {
+            f.cornerValues[i] = static_cast<int>(f.vertexIndices[i]) + 1;
+        }
+        def.faces.push_back(std::move(f));
+    }
+    return def;
+}
+
+PolyhedronDef buildD6() {
+    PolyhedronDef def{};
+    def.type = DieType::D6;
+    def.vertices = {
+        {-1, -1, -1}, {1, -1, -1}, {-1, 1, -1}, {1, 1, -1},
+        {-1, -1,  1}, {1, -1,  1}, {-1, 1,  1}, {1, 1,  1}
+    };
+    def.restHeight = 1.0f;
+    def.boundRadius = 1.18f;
+    def.inertiaFactor = 2.0f / 3.0f;
+    def.settleDotThreshold = 0.78f;
+    def.readFromBottomFace = false;
+
+    // Matches standard Western d6 layout (+Z=1, -Z=6, +Y=2, -Y=5, +X=3, -X=4)
+    struct D6FaceSpec { Vec3 n; Vec3 u; Vec3 v; int val; };
+    static constexpr D6FaceSpec kSpecs[6] = {
+        {{ 0,  0,  1}, { 1,  0,  0}, { 0,  1,  0}, 1},
+        {{ 0,  0, -1}, {-1,  0,  0}, { 0,  1,  0}, 6},
+        {{ 0,  1,  0}, { 1,  0,  0}, { 0,  0, -1}, 2},
+        {{ 0, -1,  0}, { 1,  0,  0}, { 0,  0,  1}, 5},
+        {{ 1,  0,  0}, { 0,  1,  0}, { 0,  0,  1}, 3},
+        {{-1,  0,  0}, { 0, -1,  0}, { 0,  0,  1}, 4}
+    };
+    for (const auto& sp : kSpecs) {
+        PolyhedronFace f = makeFaceFromNormal(def.vertices, sp.n, sp.val, 0.05f);
+        f.uAxis = sp.u;
+        f.vAxis = sp.v;
+        def.faces.push_back(std::move(f));
+    }
+    return def;
+}
+
+PolyhedronDef buildD8() {
+    PolyhedronDef def{};
+    def.type = DieType::D8;
+    constexpr float s = 1.48f;
+    def.vertices = {
+        { s,  0,  0}, {-s,  0,  0},
+        { 0,  s,  0}, { 0, -s,  0},
+        { 0,  0,  s}, { 0,  0, -s}
+    };
+    def.restHeight = s / std::sqrt(3.0f);
+    def.boundRadius = 1.12f;
+    def.inertiaFactor = 0.62f;
+    def.settleDotThreshold = 0.80f;
+    def.readFromBottomFace = false;
+
+    // 4 opposite pairs summing to 9
+    static constexpr Vec3 kNormals[8] = {
+        { 1,  1,  1}, {-1, -1, -1}, // 1, 8
+        {-1,  1,  1}, { 1, -1, -1}, // 2, 7
+        {-1, -1,  1}, { 1,  1, -1}, // 3, 6
+        { 1, -1,  1}, {-1,  1, -1}  // 4, 5
+    };
+    static constexpr int kValues[8] = {1, 8, 2, 7, 3, 6, 4, 5};
+    for (int i = 0; i < 8; ++i) {
+        def.faces.push_back(makeFaceFromNormal(def.vertices, kNormals[i], kValues[i], 0.05f));
+    }
+    return def;
+}
+
+PolyhedronDef buildD10() {
+    PolyhedronDef def{};
+    def.type = DieType::D10;
+    constexpr float r = 1.38f;
+    constexpr float c = 1.32f;
+    // Exact coplanarity ratio for pentagonal trapezohedron kites: tan^2(18 deg)
+    const float cos36 = std::cos(kPi * 0.2f);
+    const float zRing = c * (1.0f - cos36) / (1.0f + cos36);
+
+    def.vertices.reserve(12);
+    def.vertices.push_back({0.0f, 0.0f,  c}); // 0: top pole
+    def.vertices.push_back({0.0f, 0.0f, -c}); // 1: bottom pole
+    for (int k = 0; k < 5; ++k) {
+        const float a = static_cast<float>(k) * (2.0f * kPi / 5.0f);
+        def.vertices.push_back({r * std::cos(a), r * std::sin(a), zRing}); // 2..6: upper ring
+    }
+    for (int k = 0; k < 5; ++k) {
+        const float a = static_cast<float>(k) * (2.0f * kPi / 5.0f) + (kPi / 5.0f);
+        def.vertices.push_back({r * std::cos(a), r * std::sin(a), -zRing}); // 7..11: lower ring
+    }
+
+    const float nz = r / std::hypot(r, c + zRing);
+    def.restHeight = c * nz;
+    def.boundRadius = 1.15f;
+    def.inertiaFactor = 0.68f;
+    def.settleDotThreshold = 0.82f;
+    def.readFromBottomFace = false;
+
+    const Vec3 topPole = def.vertices[0];
+    const Vec3 botPole = def.vertices[1];
+
+    // Upper 5 kite faces (odd values: 1, 3, 5, 7, 9)
+    for (int k = 0; k < 5; ++k) {
+        const uint8_t u0 = static_cast<uint8_t>(2 + k);
+        const uint8_t l0 = static_cast<uint8_t>(7 + k);
+        const uint8_t u1 = static_cast<uint8_t>(2 + ((k + 1) % 5));
+        const Vec3 e1 = def.vertices[u0] - topPole;
+        const Vec3 e2 = def.vertices[u1] - topPole;
+        Vec3 n = normalize(cross(e1, e2));
+        if (dot(n, topPole) < 0.0f) n = -n;
+        PolyhedronFace f = makeFaceFromNormal(def.vertices, n, 2 * k + 1, 0.04f, &topPole);
+        // Ensure exact 4 kite vertices even with tight tolerance
+        (void)l0;
+        def.faces.push_back(std::move(f));
+    }
+
+    // Lower 5 kite faces (even values opposite upper faces so opposite sum == 11)
+    static constexpr int kLowerVals[5] = {6, 4, 2, 10, 8};
+    for (int k = 0; k < 5; ++k) {
+        const uint8_t l0 = static_cast<uint8_t>(7 + k);
+        const uint8_t l1 = static_cast<uint8_t>(7 + ((k + 1) % 5));
+        const Vec3 e1 = def.vertices[l1] - botPole;
+        const Vec3 e2 = def.vertices[l0] - botPole;
+        Vec3 n = normalize(cross(e1, e2));
+        if (dot(n, botPole) < 0.0f) n = -n;
+        PolyhedronFace f = makeFaceFromNormal(def.vertices, n, kLowerVals[k], 0.04f, &botPole);
+        def.faces.push_back(std::move(f));
+    }
+    return def;
+}
+
+PolyhedronDef buildD12() {
+    PolyhedronDef def{};
+    def.type = DieType::D12;
+    const float phi = (1.0f + std::sqrt(5.0f)) * 0.5f;
+    const float invPhi = 1.0f / phi;
+    constexpr float s = 0.78f;
+
+    // 20 vertices of regular dodecahedron
+    for (int sx : {-1, 1}) {
+        for (int sy : {-1, 1}) {
+            for (int sz : {-1, 1}) {
+                def.vertices.push_back(Vec3{static_cast<float>(sx), static_cast<float>(sy), static_cast<float>(sz)} * s);
+            }
+        }
+    }
+    for (int s1 : {-1, 1}) {
+        for (int s2 : {-1, 1}) {
+            const float f1 = static_cast<float>(s1);
+            const float f2 = static_cast<float>(s2);
+            def.vertices.push_back(Vec3{0.0f, f1 * invPhi, f2 * phi} * s);
+            def.vertices.push_back(Vec3{f1 * invPhi, f2 * phi, 0.0f} * s);
+            def.vertices.push_back(Vec3{f2 * phi, 0.0f, f1 * invPhi} * s);
+        }
+    }
+
+    // 6 opposite pairs of pentagonal face normals (dual icosahedron vertices matching our cyclic vertex basis)
+    const Vec3 halfNormals[6] = {
+        {0.0f,  phi,  1.0f},
+        {0.0f,  phi, -1.0f},
+        { phi,  1.0f, 0.0f},
+        { phi, -1.0f, 0.0f},
+        { 1.0f, 0.0f,  phi},
+        {-1.0f, 0.0f,  phi}
+    };
+    def.restHeight = s * (phi * phi) / std::sqrt(1.0f + phi * phi);
+    def.boundRadius = 1.24f;
+    def.inertiaFactor = 0.78f;
+    def.settleDotThreshold = 0.88f;
+    def.readFromBottomFace = false;
+
+    for (int i = 0; i < 6; ++i) {
+        const int vA = i + 1;
+        const int vB = 13 - vA;
+        def.faces.push_back(makeFaceFromNormal(def.vertices, halfNormals[i], vA, 0.05f));
+        def.faces.push_back(makeFaceFromNormal(def.vertices, -halfNormals[i], vB, 0.05f));
+    }
+    return def;
+}
+
+PolyhedronDef buildD20() {
+    PolyhedronDef def{};
+    def.type = DieType::D20;
+    const float phi = (1.0f + std::sqrt(5.0f)) * 0.5f;
+    const float invPhi = 1.0f / phi;
+    const float normScale = 1.44f / std::sqrt(1.0f + phi * phi);
+
+    // 12 vertices of regular icosahedron
+    for (int s1 : {-1, 1}) {
+        for (int s2 : {-1, 1}) {
+            const float f1 = static_cast<float>(s1);
+            const float f2 = static_cast<float>(s2);
+            def.vertices.push_back(Vec3{0.0f, f1, f2 * phi} * normScale);
+            def.vertices.push_back(Vec3{f1, f2 * phi, 0.0f} * normScale);
+            def.vertices.push_back(Vec3{f2 * phi, 0.0f, f1} * normScale);
+        }
+    }
+
+    // 10 opposite pairs of triangular face normals (dual dodecahedron vertices matching our cyclic vertex basis)
+    const Vec3 halfNormals[10] = {
+        { 1.0f,   1.0f,  1.0f},
+        { 1.0f,   1.0f, -1.0f},
+        { 1.0f,  -1.0f,  1.0f},
+        {-1.0f,   1.0f,  1.0f},
+        { invPhi, 0.0f,  phi},
+        {-invPhi, 0.0f,  phi},
+        { 0.0f,   phi,   invPhi},
+        { 0.0f,   phi,  -invPhi},
+        { phi,    invPhi, 0.0f},
+        { phi,   -invPhi, 0.0f}
+    };
+    def.restHeight = 1.44f * std::sqrt((5.0f + 2.0f * std::sqrt(5.0f)) / 15.0f);
+    def.boundRadius = 1.30f;
+    def.inertiaFactor = 0.84f;
+    def.settleDotThreshold = 0.92f;
+    def.readFromBottomFace = false;
+
+    // Pair opposite faces to sum to 21
+    static constexpr int kPairVals[10] = {20, 14, 8, 2, 18, 12, 6, 16, 10, 4};
+    for (int i = 0; i < 10; ++i) {
+        const int vA = kPairVals[i];
+        const int vB = 21 - vA;
+        def.faces.push_back(makeFaceFromNormal(def.vertices, halfNormals[i], vA, 0.05f));
+        def.faces.push_back(makeFaceFromNormal(def.vertices, -halfNormals[i], vB, 0.05f));
+    }
+    return def;
+}
+
+} // namespace
+
+const PolyhedronDef& getPolyhedronDef(DieType type) noexcept {
+    static const std::array<PolyhedronDef, kDieTypeCount> kDefs = {
+        buildD4(), buildD6(), buildD8(), buildD10(), buildD12(), buildD20()
+    };
+    const size_t idx = static_cast<size_t>(type);
+    return kDefs[(idx < kDieTypeCount) ? idx : 1u];
+}
+
 DicePhysicsWorld::DicePhysicsWorld() = default;
 
 void DicePhysicsWorld::setBounds(float width, float height) noexcept {
     boundsW_ = std::max(320.0f, width);
     boundsH_ = std::max(240.0f, height);
     for (auto& d : dice_) {
-        clampPositionToFrustum(d.pos, d.halfExtent * 1.15f, boundsW_, boundsH_);
+        const auto& poly = getPolyhedronDef(d.type);
+        clampPositionToFrustum(d.pos, d.halfExtent * poly.boundRadius, boundsW_, boundsH_);
     }
 }
 
-int DicePhysicsWorld::spawnDie(float x, float y, float z, const DieStyle& style, float halfExtent) {
+int DicePhysicsWorld::spawnDie(float x, float y, float z, const DieStyle& style, float halfExtent, DieType type) {
+    const auto& poly = getPolyhedronDef(type);
     DieBody d{};
     d.id = nextId_++;
-    d.pos = {x, y, std::max(z, halfExtent)};
+    d.type = type;
+    const float restZ = halfExtent * poly.restHeight;
+    d.pos = {x, y, std::max(z, restZ)};
     d.halfExtent = halfExtent;
     d.mass = 1.0f;
     d.invMass = 1.0f;
-    // Solid cube moment of inertia: I = (1/6) * m * s^2 = (2/3) * m * halfExtent^2
-    const float inertia = (2.0f / 3.0f) * d.mass * halfExtent * halfExtent;
+    const float inertia = poly.inertiaFactor * d.mass * halfExtent * halfExtent;
     d.invInertia = 1.0f / std::max(1.0f, inertia);
     d.style = style;
 
@@ -147,6 +490,22 @@ int DicePhysicsWorld::spawnDie(float x, float y, float z, const DieStyle& style,
     updateTopValue(d);
     dice_.push_back(d);
     return d.id;
+}
+
+size_t DicePhysicsWorld::removeDiceByIds(const std::vector<int>& ids, size_t minRemaining) {
+    if (ids.empty() || dice_.size() <= minRemaining) return 0;
+    size_t removed = 0;
+    for (int targetId : ids) {
+        if (dice_.size() <= minRemaining) break;
+        auto it = std::find_if(dice_.begin(), dice_.end(), [targetId](const DieBody& d) {
+            return d.id == targetId && !d.grabbed;
+        });
+        if (it != dice_.end()) {
+            dice_.erase(it);
+            ++removed;
+        }
+    }
+    return removed;
 }
 
 void DicePhysicsWorld::clear() {
@@ -256,40 +615,103 @@ void DicePhysicsWorld::grabDie(int index, uint32_t pointerId, float x, float y) 
     if (index < 0 || index >= static_cast<int>(dice_.size())) return;
     auto& d = dice_[static_cast<size_t>(index)];
     if (d.grabbed) return;
+    const auto& poly = getPolyhedronDef(d.type);
     d.grabbed = true;
     d.sleeping = false;
     d.sleepTimer = 0.0f;
     d.ownerPointer = pointerId;
+    d.grabOffset = {0.0f, 0.0f, 0.0f};
     d.grabTarget = {x, y, std::max(d.halfExtent * 4.0f, 58.0f)};
-    clampPositionToFrustum(d.grabTarget, d.halfExtent * 1.15f, boundsW_, boundsH_);
+    clampPositionToFrustum(d.grabTarget, d.halfExtent * poly.boundRadius, boundsW_, boundsH_);
+}
+
+void DicePhysicsWorld::grabDiceGroup(const std::vector<int>& dieIds, uint32_t pointerId, float x, float y) {
+    std::vector<DieBody*> group;
+    group.reserve(dieIds.size());
+    for (int id : dieIds) {
+        for (auto& d : dice_) {
+            if (d.id == id && !d.grabbed) {
+                group.push_back(&d);
+                break;
+            }
+        }
+    }
+    if (group.empty()) return;
+
+    const size_t n = group.size();
+    for (size_t i = 0; i < n; ++i) {
+        DieBody& d = *group[i];
+        const auto& poly = getPolyhedronDef(d.type);
+        d.grabbed = true;
+        d.sleeping = false;
+        d.sleepTimer = 0.0f;
+        d.ownerPointer = pointerId;
+
+        if (n == 1) {
+            d.grabOffset = {0.0f, 0.0f, 0.0f};
+        } else {
+            // Arrange grabbed dice into a snug "handful" cluster around the pointer
+            const size_t ringSize = (n <= 6) ? n : ((i < 6) ? 6u : (n - 6u));
+            const size_t ringIdx = (i < 6) ? i : (i - 6u);
+            const float ringRadius = (i < 6) ? (d.halfExtent * (n == 2 ? 1.25f : 1.55f))
+                                             : (d.halfExtent * 2.85f);
+            const float ang = (static_cast<float>(ringIdx) / static_cast<float>(ringSize)) * (2.0f * kPi)
+                            + ((i >= 6) ? (kPi / static_cast<float>(ringSize)) : 0.0f);
+            d.grabOffset = {
+                std::cos(ang) * ringRadius,
+                std::sin(ang) * ringRadius,
+                static_cast<float>(i % 2) * 10.0f
+            };
+        }
+
+        d.grabTarget = {
+            x + d.grabOffset.x,
+            y + d.grabOffset.y,
+            std::max(d.halfExtent * 4.0f, 58.0f) + d.grabOffset.z
+        };
+        clampPositionToFrustum(d.grabTarget, d.halfExtent * poly.boundRadius, boundsW_, boundsH_);
+    }
 }
 
 void DicePhysicsWorld::moveGrabbedDie(uint32_t pointerId, float x, float y) {
     for (auto& d : dice_) {
         if (d.grabbed && d.ownerPointer == pointerId) {
-            d.grabTarget = {x, y, std::max(d.halfExtent * 4.0f, 58.0f)};
-            clampPositionToFrustum(d.grabTarget, d.halfExtent * 1.15f, boundsW_, boundsH_);
+            const auto& poly = getPolyhedronDef(d.type);
+            d.grabTarget = {
+                x + d.grabOffset.x,
+                y + d.grabOffset.y,
+                std::max(d.halfExtent * 4.0f, 58.0f) + d.grabOffset.z
+            };
+            clampPositionToFrustum(d.grabTarget, d.halfExtent * poly.boundRadius, boundsW_, boundsH_);
         }
     }
 }
 
 void DicePhysicsWorld::releaseGrabbedDie(uint32_t pointerId, float flickVx, float flickVy) {
     std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
+    int groupCount = 0;
+    for (const auto& d : dice_) {
+        if (d.grabbed && d.ownerPointer == pointerId) ++groupCount;
+    }
+
     for (auto& d : dice_) {
         if (d.grabbed && d.ownerPointer == pointerId) {
             d.grabbed = false;
             d.ownerPointer = 0;
+            d.grabOffset = {0.0f, 0.0f, 0.0f};
             d.sleeping = false;
             d.sleepTimer = 0.0f;
             const float speed = std::hypot(flickVx, flickVy);
-            d.vel.x = std::clamp(flickVx * 0.72f, -1500.0f, 1500.0f);
-            d.vel.y = std::clamp(flickVy * 0.72f, -1500.0f, 1500.0f);
-            d.vel.z = std::clamp(180.0f + speed * 0.22f, 180.0f, 520.0f);
+            const float scatterXY = (groupCount > 1) ? 120.0f : 0.0f;
+            const float scatterZ  = (groupCount > 1) ? 55.0f  : 0.0f;
+            d.vel.x = std::clamp(flickVx * 0.72f + dist(rng_) * scatterXY, -1500.0f, 1500.0f);
+            d.vel.y = std::clamp(flickVy * 0.72f + dist(rng_) * scatterXY, -1500.0f, 1500.0f);
+            d.vel.z = std::clamp(180.0f + speed * 0.22f + dist(rng_) * scatterZ, 160.0f, 540.0f);
             // Natural spin coupled to throw direction + slight random tumble
             const float invR = 1.0f / std::max(10.0f, d.halfExtent);
-            d.angVel.x = -d.vel.y * invR * 0.65f + dist(rng_) * 8.0f;
-            d.angVel.y = d.vel.x * invR * 0.65f + dist(rng_) * 8.0f;
-            d.angVel.z = dist(rng_) * 10.0f;
+            d.angVel.x = -d.vel.y * invR * 0.65f + dist(rng_) * 9.0f;
+            d.angVel.y = d.vel.x * invR * 0.65f + dist(rng_) * 9.0f;
+            d.angVel.z = dist(rng_) * 11.0f;
         }
     }
 }
@@ -409,62 +831,60 @@ void DicePhysicsWorld::substep(float dt) {
         updateTopValue(d);
         if (d.sleeping) continue;
 
+        const auto& poly = getPolyhedronDef(d.type);
+        const float restZ = d.halfExtent * poly.restHeight;
         const float vSpeed = length(d.vel);
         const float wSpeed = length(d.angVel);
-        const bool nearFloor = (d.pos.z <= d.halfExtent * 1.32f);
+        const bool nearFloor = (d.pos.z <= restZ * 1.35f + 4.0f);
 
-        // When low and slow on the table, apply gentle face-settling torque & damping
-        // so the die lands solidly on its face instead of micro-rocking edge-to-edge.
-        if (nearFloor && vSpeed < 160.0f && wSpeed < 5.5f) {
-            static constexpr Vec3 kLocalNormals[6] = {
-                {0, 0, 1}, {0, 0, -1}, {0, 1, 0}, {0, -1, 0}, {1, 0, 0}, {-1, 0, 0}
-            };
-            Vec3 bestWorldN{0, 0, 1};
-            float bestZ = -2.0f;
-            for (const auto& ln : kLocalNormals) {
-                const Vec3 wn = rotateVec(d.rot, ln);
-                if (wn.z > bestZ) {
-                    bestZ = wn.z;
+        // Find the face pointing most downward (-Z) — works uniformly for all polyhedra including D4
+        auto findBottomFaceNormal = [&]() -> std::pair<Vec3, float> {
+            Vec3 bestWorldN{0.0f, 0.0f, -1.0f};
+            float bestDown = -2.0f; // dot(wn, {0, 0, -1}) == -wn.z
+            for (const auto& f : poly.faces) {
+                const Vec3 wn = rotateVec(d.rot, f.normal);
+                const float down = -wn.z;
+                if (down > bestDown) {
+                    bestDown = down;
                     bestWorldN = wn;
                 }
             }
-            // Only pull toward flat if already leaning clearly toward a face (not balanced on an edge)
-            if (bestZ > 0.78f) {
-                const Vec3 tiltAxis = cross(bestWorldN, Vec3{0.0f, 0.0f, 1.0f});
+            return {bestWorldN, bestDown};
+        };
+
+        // When low and slow on the table, apply gentle face-settling torque & damping
+        // so the die lands solidly on its face instead of micro-rocking edge-to-edge.
+        float bestDownForSleep = 0.0f;
+        if (nearFloor && vSpeed < 190.0f && wSpeed < 7.5f) {
+            const auto [bestWorldN, bestDown] = findBottomFaceNormal();
+            bestDownForSleep = bestDown;
+            if (bestDown > poly.settleDotThreshold) {
+                const Vec3 tiltAxis = cross(bestWorldN, Vec3{0.0f, 0.0f, -1.0f});
                 d.angVel += tiltAxis * (28.0f * dt);
-                d.angVel *= std::exp(-7.5f * dt);
-                d.vel.x *= std::exp(-5.0f * dt);
-                d.vel.y *= std::exp(-5.0f * dt);
+                d.angVel *= std::exp(-8.5f * dt);
+                d.vel.x *= std::exp(-5.5f * dt);
+                d.vel.y *= std::exp(-5.5f * dt);
             }
         }
 
         const bool canSleep = !motionEnabled_ || (shakeMag < 1.8f && gravityDir_.z < -0.45f);
-        if (canSleep && d.pos.z <= d.halfExtent * 1.18f && vSpeed < 34.0f && wSpeed < 1.25f) {
+        const bool flatEnough = (bestDownForSleep > 0.985f && vSpeed < 48.0f && wSpeed < 2.2f);
+        if (canSleep && d.pos.z <= restZ * 1.24f + 3.0f &&
+            ((vSpeed < 36.0f && wSpeed < 1.35f) || flatEnough)) {
             d.sleepTimer += dt;
             if (d.sleepTimer > 0.12f) {
-                // Snap top face cleanly to exact +Z while preserving natural yaw around Z
-                static constexpr Vec3 kLocalNormals[6] = {
-                    {0, 0, 1}, {0, 0, -1}, {0, 1, 0}, {0, -1, 0}, {1, 0, 0}, {-1, 0, 0}
-                };
-                Vec3 bestWorldN{0, 0, 1};
-                float bestZ = -2.0f;
-                for (const auto& ln : kLocalNormals) {
-                    const Vec3 wn = rotateVec(d.rot, ln);
-                    if (wn.z > bestZ) {
-                        bestZ = wn.z;
-                        bestWorldN = wn;
-                    }
-                }
-                const Vec3 axis = cross(bestWorldN, Vec3{0.0f, 0.0f, 1.0f});
+                // Snap bottom resting face cleanly to exact -Z while preserving natural yaw around Z
+                const auto [bestWorldN, bestDown] = findBottomFaceNormal();
+                const Vec3 axis = cross(bestWorldN, Vec3{0.0f, 0.0f, -1.0f});
                 const float sinA = length(axis);
                 if (sinA > 1e-4f) {
-                    const float angle = std::atan2(sinA, std::clamp(bestZ, -1.0f, 1.0f));
+                    const float angle = std::atan2(sinA, std::clamp(bestDown, -1.0f, 1.0f));
                     const Vec3 u = axis * (1.0f / sinA);
                     const float half = angle * 0.5f;
                     const Quat alignQ{std::cos(half), u.x * std::sin(half), u.y * std::sin(half), u.z * std::sin(half)};
                     d.rot = normalize(mul(alignQ, d.rot));
                 }
-                d.pos.z = d.halfExtent;
+                d.pos.z = restZ;
                 d.vel = {0.0f, 0.0f, 0.0f};
                 d.angVel = {0.0f, 0.0f, 0.0f};
                 d.sleeping = true;
@@ -479,26 +899,36 @@ void DicePhysicsWorld::substep(float dt) {
 void DicePhysicsWorld::resolvePlaneContact(DieBody& d, const Vec3& n, float planeDist,
                                            float restitution, float friction) {
     const float h = d.halfExtent;
-    static constexpr Vec3 kLocalCorners[8] = {
-        {-1, -1, -1}, {1, -1, -1}, {-1, 1, -1}, {1, 1, -1},
-        {-1, -1,  1}, {1, -1,  1}, {-1, 1,  1}, {1, 1,  1}
-    };
+    const auto& poly = getPolyhedronDef(d.type);
 
     float maxPen = 0.0f;
-    Vec3 penCorners[8];
-    int contactCount = 0;
+    Vec3 worldOffsets[24];
+    float signedDists[24];
+    const size_t vCount = std::min<size_t>(poly.vertices.size(), 24);
 
-    for (int i = 0; i < 8; ++i) {
-        const Vec3 r = rotateVec(d.rot, kLocalCorners[i] * h);
+    for (size_t i = 0; i < vCount; ++i) {
+        const Vec3 r = rotateVec(d.rot, poly.vertices[i] * h);
         const Vec3 worldPt = d.pos + r;
-        const float signedDist = dot(worldPt, n) - planeDist;
-        if (signedDist < 0.0f) {
-            const float pen = -signedDist;
-            if (pen > maxPen) maxPen = pen;
-            penCorners[contactCount++] = r;
+        const float sd = dot(worldPt, n) - planeDist;
+        worldOffsets[i] = r;
+        signedDists[i] = sd;
+        if (sd < 0.0f && -sd > maxPen) {
+            maxPen = -sd;
         }
     }
 
+    if (maxPen <= 0.0f) return;
+
+    // Include all vertices within a small manifold slop (0.9px) so resting 3-vertex faces (d4/d8/d20)
+    // share the contact impulse instead of seesawing on a single penetrating vertex.
+    Vec3 penCorners[24];
+    int contactCount = 0;
+    constexpr float kContactSlop = 0.9f;
+    for (size_t i = 0; i < vCount; ++i) {
+        if (signedDists[i] <= kContactSlop) {
+            penCorners[contactCount++] = worldOffsets[i];
+        }
+    }
     if (contactCount == 0) return;
 
     // Positional correction
@@ -548,13 +978,14 @@ void DicePhysicsWorld::resolvePlaneContact(DieBody& d, const Vec3& n, float plan
 
     // Extra damping when multiple corners are resting on the table floor
     if (contactCount >= 2 && n.z > 0.9f) {
-        const float damp = (contactCount >= 4) ? 0.78f : 0.92f;
+        const float damp = (contactCount >= 3) ? 0.74f : 0.90f;
         d.angVel *= damp;
-        d.vel.x *= 0.94f;
-        d.vel.y *= 0.94f;
+        d.vel.x *= 0.93f;
+        d.vel.y *= 0.93f;
     }
 
-    if (onImpact_ && peakImpactSpeed > 85.0f) {
+    const float soundThreshold = (contactCount >= 3 && n.z > 0.9f) ? 120.0f : 85.0f;
+    if (onImpact_ && peakImpactSpeed > soundThreshold) {
         onImpact_(ImpactEvent{d.id, peakImpactSpeed, d.pos.x, d.pos.y, false});
     }
 }
@@ -563,8 +994,10 @@ void DicePhysicsWorld::resolveDieToDie(DieBody& a, DieBody& b) {
     if (a.sleeping && b.sleeping) return;
     if (a.grabbed && b.grabbed) return;
 
+    const auto& polyA = getPolyhedronDef(a.type);
+    const auto& polyB = getPolyhedronDef(b.type);
     const Vec3 delta = b.pos - a.pos;
-    const float minDist = (a.halfExtent + b.halfExtent) * 1.18f;
+    const float minDist = a.halfExtent * polyA.boundRadius + b.halfExtent * polyB.boundRadius;
     const float distSq = dot(delta, delta);
     if (distSq >= minDist * minDist || distSq < 1e-5f) return;
 
@@ -603,22 +1036,15 @@ void DicePhysicsWorld::resolveDieToDie(DieBody& a, DieBody& b) {
 }
 
 void DicePhysicsWorld::updateTopValue(DieBody& d) noexcept {
-    // Standard Western d6 layout (opposite faces sum to 7):
-    // +Z = 1, -Z = 6, +Y = 2, -Y = 5, +X = 3, -X = 4
-    static constexpr struct { Vec3 localNormal; int value; } kFaces[6] = {
-        {{ 0,  0,  1}, 1},
-        {{ 0,  0, -1}, 6},
-        {{ 0,  1,  0}, 2},
-        {{ 0, -1,  0}, 5},
-        {{ 1,  0,  0}, 3},
-        {{-1,  0,  0}, 4}
-    };
-    float bestZ = -2.0f;
+    const auto& poly = getPolyhedronDef(d.type);
+    float bestScore = -2.0f;
     int bestVal = 1;
-    for (const auto& f : kFaces) {
-        const Vec3 wn = rotateVec(d.rot, f.localNormal);
-        if (wn.z > bestZ) {
-            bestZ = wn.z;
+    for (const auto& f : poly.faces) {
+        const Vec3 wn = rotateVec(d.rot, f.normal);
+        // D4 reads from the resting bottom face (-Z); all other dice read from the top face (+Z)
+        const float score = poly.readFromBottomFace ? (-wn.z) : wn.z;
+        if (score > bestScore) {
+            bestScore = score;
             bestVal = f.value;
         }
     }

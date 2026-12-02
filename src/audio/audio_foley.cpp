@@ -1,11 +1,16 @@
+﻿#define MA_NO_DECODING
+#define MA_NO_ENCODING
+#define MA_NO_RESOURCE_MANAGER
+#define MA_NO_NODE_GRAPH
+#define MA_NO_ENGINE
+#define MA_NO_GENERATION
+#define MA_NO_STDIO
 #define MINIAUDIO_IMPLEMENTATION
 #include "miniaudio.h"
 #include "solengine/audio_foley.hpp"
-#include "eatsbits/eatscript/evaluator.hpp"
 #include <algorithm>
+#include <cctype>
 #include <cmath>
-#include <fstream>
-#include <iostream>
 
 namespace solengine {
 
@@ -330,6 +335,34 @@ void AudioFoleyEngine::populateDefaultBank(FoleySoundBank& bank) {
         dr.panDev = 0.04f;
     }
 
+    // DiceImpact baseline (Rigid-body die landing on tabletop surface)
+    {
+        auto& di = bank.coreSounds[FoleySound::DiceImpact];
+        di.name = "dice_impact";
+        di.soundId = FoleySound::DiceImpact;
+        di.isCustom = false;
+        di.durationBase = 0.062f;
+        di.durationDev = 0.10f;
+        di.gainBase = 1.0f;
+        di.gainDev = 0.06f;
+        di.panBase = 0.0f;
+        di.panDev = 0.03f;
+    }
+
+    // DiceCollide baseline (Surface-independent die-to-die resin clack)
+    {
+        auto& dc = bank.coreSounds[FoleySound::DiceCollide];
+        dc.name = "dice_collide";
+        dc.soundId = FoleySound::DiceCollide;
+        dc.isCustom = false;
+        dc.durationBase = 0.026f;
+        dc.durationDev = 0.10f;
+        dc.gainBase = 1.0f;
+        dc.gainDev = 0.06f;
+        dc.panBase = 0.0f;
+        dc.panDev = 0.03f;
+    }
+
     // Classic sequence structures preserved for custom script backward compatibility
     {
         auto& shSeq = bank.coreSequences[FoleySound::Shuffle];
@@ -392,9 +425,6 @@ void AudioFoleyEngine::applyPreset(const std::string& presetName) {
 
     if (lower == "casino" || lower == "casino_baize" || lower == "default") {
         p = {4200.0f, 0.85f, 5.0f, 0.00018f, 7500.0f, 3200.0f};
-    } else if (lower == "glass" || lower == "crystal") {
-        loadFromEatsFile("sounds/glass_crystal.eats");
-        return;
     } else if (lower == "plastic" || lower == "copag" || lower == "copag_plastic") {
         p = {6000.0f, 1.40f, 9.0f, 0.00009f, 13500.0f, 4800.0f};
     } else if (lower == "bicycle" || lower == "vintage_bicycle" || lower == "paper") {
@@ -407,9 +437,6 @@ void AudioFoleyEngine::applyPreset(const std::string& presetName) {
 
 bool AudioFoleyEngine::init(bool enableHardwareDevice) {
     if (initialized_) return true;
-
-    // Check for optional default soundpack script on disk
-    loadFromEatsFile("sounds/default.eats");
 
     if (!enableHardwareDevice) {
         initialized_ = true;
@@ -1326,6 +1353,241 @@ void AudioFoleyEngine::handleTrigger(uint16_t soundId, float intensity, float pa
             allocateVoice(v);
             break;
         }
+
+        case FoleySound::DiceImpact: {
+            // Rigid-body die impact on tabletop surface:
+            // Layer 1: Low-end table-coupling thud (pitch-swept sine, 115-175Hz -> 46-82Hz)
+            // Layer 2: Low-mid die mass / body knock (low-Q bandpass pink noise, 210-480Hz)
+            // Layer 3: Rigid resin contact modal clack (2 parallel modal bandpasses, 1.0-3.8kHz)
+            // Master surface compliance filter: cascaded 4-pole (24 dB/oct) lowpass on Layers 2+3
+            placeAlternator_++;
+            const float velNorm = std::clamp(intensity, 0.05f, 1.0f);
+            const float pitchCycle = (static_cast<float>((placeAlternator_ * 5) % 9) - 4.0f) * 0.032f;
+            const float diePitch = std::clamp((1.0f + (pitchCycle + nextNoise() * 0.055f) * varScale) * trigPitch, 0.60f, 1.65f);
+
+            Voice v{};
+            v.reset();
+            v.active = true;
+            v.type = VoiceType::DiceImpact;
+            v.soundId = FoleySound::DiceImpact;
+            v.intensity = velNorm * (1.0f + nextNoise() * 0.07f * varScale);
+            v.pitchMod = diePitch;
+            v.pan = std::clamp(pan + nextNoise() * 0.025f * varScale, -1.0f, 1.0f);
+            v.continuousIdx = static_cast<float>(nextRng() % kNoiseBufferSize);
+            v.velvetIdx = static_cast<float>(nextRng() % kNoiseBufferSize);
+            v.velvetPlaybackRate = std::clamp(diePitch * (1.0f + nextNoise() * 0.08f * varScale), 0.72f, 1.38f);
+
+            const SurfaceAcousticMaterial surf = surfaceMaterial_.load(std::memory_order_relaxed);
+            float lpBaseHz = 520.0f;
+            float lpVelSpanHz = 320.0f;
+            float thudStartHz = 112.0f;
+            float thudEndHz = 46.0f;
+            float thudGain = 0.56f;
+            float bodyFreqHz = 225.0f;
+            float bodyQ = 1.10f;
+            float bodyGain = 1.20f;
+            float clack1Hz = 1050.0f;
+            float clack2Hz = 2250.0f;
+            float clackQ = 1.6f;
+            float clack1Gain = 0.45f;
+            float clack2Gain = 0.25f;
+            float lenScale = 1.05f;
+            float microBounceGain = 0.0f;
+
+            switch (surf) {
+                case SurfaceAcousticMaterial::Felt:
+                    // Plush velvet over wooden table: steep lowpass thud, warm deep coupling, zero harsh clatter
+                    lpBaseHz = 460.0f;
+                    lpVelSpanHz = 340.0f;
+                    thudStartHz = 110.0f;
+                    thudEndHz = 46.0f;
+                    thudGain = 0.58f;
+                    bodyFreqHz = 220.0f;
+                    bodyQ = 1.05f;
+                    bodyGain = 1.25f;
+                    clack1Hz = 1020.0f;
+                    clack2Hz = 2150.0f;
+                    clackQ = 1.4f;
+                    clack1Gain = 0.42f;
+                    clack2Gain = 0.20f;
+                    lenScale = 1.10f;
+                    microBounceGain = 0.0f;
+                    break;
+                case SurfaceAcousticMaterial::Leather:
+                    // Firm matte hide: warm damped knock with subtle mid definition
+                    lpBaseHz = 1150.0f;
+                    lpVelSpanHz = 950.0f;
+                    thudStartHz = 124.0f;
+                    thudEndHz = 54.0f;
+                    thudGain = 0.48f;
+                    bodyFreqHz = 295.0f;
+                    bodyQ = 1.25f;
+                    bodyGain = 1.15f;
+                    clack1Hz = 1180.0f;
+                    clack2Hz = 2450.0f;
+                    clackQ = 1.9f;
+                    clack1Gain = 0.62f;
+                    clack2Gain = 0.36f;
+                    lenScale = 0.96f;
+                    microBounceGain = 0.08f;
+                    break;
+                case SurfaceAcousticMaterial::Wood:
+                    // Lacquered wood table: hollow board resonance + crisp resin contact
+                    lpBaseHz = 3000.0f;
+                    lpVelSpanHz = 2400.0f;
+                    thudStartHz = 142.0f;
+                    thudEndHz = 62.0f;
+                    thudGain = 0.42f;
+                    bodyFreqHz = 365.0f;
+                    bodyQ = 1.55f;
+                    bodyGain = 1.08f;
+                    clack1Hz = 1320.0f;
+                    clack2Hz = 2780.0f;
+                    clackQ = 2.6f;
+                    clack1Gain = 0.85f;
+                    clack2Gain = 0.58f;
+                    lenScale = 0.92f;
+                    microBounceGain = 0.18f;
+                    break;
+                case SurfaceAcousticMaterial::Stone:
+                    // Dense marble/slate slab: crisp sharp clack, minimal hollow boom
+                    lpBaseHz = 6500.0f;
+                    lpVelSpanHz = 4200.0f;
+                    thudStartHz = 165.0f;
+                    thudEndHz = 76.0f;
+                    thudGain = 0.14f;
+                    bodyFreqHz = 470.0f;
+                    bodyQ = 1.65f;
+                    bodyGain = 0.72f;
+                    clack1Hz = 1580.0f;
+                    clack2Hz = 3350.0f;
+                    clackQ = 3.4f;
+                    clack1Gain = 1.05f;
+                    clack2Gain = 0.88f;
+                    lenScale = 0.74f;
+                    microBounceGain = 0.24f;
+                    break;
+                case SurfaceAcousticMaterial::Metal:
+                    // Brushed metal tray: bright crisp contact + tighter higher-Q modes
+                    lpBaseHz = 8200.0f;
+                    lpVelSpanHz = 4800.0f;
+                    thudStartHz = 178.0f;
+                    thudEndHz = 84.0f;
+                    thudGain = 0.11f;
+                    bodyFreqHz = 520.0f;
+                    bodyQ = 1.85f;
+                    bodyGain = 0.58f;
+                    clack1Hz = 1780.0f;
+                    clack2Hz = 3850.0f;
+                    clackQ = 4.6f;
+                    clack1Gain = 1.10f;
+                    clack2Gain = 0.96f;
+                    lenScale = 0.72f;
+                    microBounceGain = 0.26f;
+                    break;
+                case SurfaceAcousticMaterial::Sand:
+                    lpBaseHz = 620.0f;
+                    lpVelSpanHz = 380.0f;
+                    thudStartHz = 96.0f;
+                    thudEndHz = 44.0f;
+                    thudGain = 0.20f;
+                    bodyFreqHz = 260.0f;
+                    bodyQ = 0.85f;
+                    bodyGain = 0.85f;
+                    clack1Hz = 1100.0f;
+                    clack2Hz = 2300.0f;
+                    clackQ = 1.1f;
+                    clack1Gain = 0.30f;
+                    clack2Gain = 0.18f;
+                    lenScale = 0.85f;
+                    break;
+                case SurfaceAcousticMaterial::Moss:
+                    lpBaseHz = 500.0f;
+                    lpVelSpanHz = 280.0f;
+                    thudStartHz = 104.0f;
+                    thudEndHz = 45.0f;
+                    thudGain = 0.36f;
+                    bodyFreqHz = 215.0f;
+                    bodyQ = 0.95f;
+                    bodyGain = 0.95f;
+                    clack1Hz = 950.0f;
+                    clack2Hz = 1950.0f;
+                    clackQ = 1.1f;
+                    clack1Gain = 0.28f;
+                    clack2Gain = 0.14f;
+                    lenScale = 0.98f;
+                    break;
+            }
+
+            // Respect physicalParams.feltDampingCutoff as an upper ceiling if set lower by theme
+            const float targetLpHz = std::min(
+                lpBaseHz + velNorm * lpVelSpanHz,
+                std::max(320.0f, pp.feltDampingCutoff * (0.95f + 0.18f * velNorm))
+            );
+            const float finalLpHz = std::clamp(targetLpHz * (1.0f + nextNoise() * 0.06f * varScale), 280.0f, 14500.0f);
+
+            v.tapLengthScale = std::clamp(lenScale * (0.86f + 0.22f * velNorm) * (1.0f + nextNoise() * 0.08f * varScale), 0.58f, 1.35f);
+            v.durationSec = std::clamp(0.064f * v.tapLengthScale, 0.034f, 0.095f);
+
+            // Thud pitch sweep (scales subtly with die pitch/size and velocity)
+            const float fStart = std::clamp(thudStartHz * (0.88f + 0.12f * diePitch) * (0.94f + 0.12f * velNorm) * (1.0f + nextNoise() * 0.06f * varScale), 65.0f, 220.0f);
+            const float fEnd = std::clamp(thudEndHz * (0.90f + 0.10f * diePitch) * (1.0f + nextNoise() * 0.05f * varScale), 34.0f, 115.0f);
+            v.dropFreq = fStart;
+            const float sweepSamples = std::max(1.0f, 0.017f * v.tapLengthScale * sr);
+            v.dropFreqStep = std::pow(fEnd / std::max(20.0f, fStart), 1.0f / sweepSamples);
+
+            v.dropThudGain = thudGain * (0.78f + 0.32f * velNorm);
+            v.dropKnockGain = bodyGain * (0.85f + 0.22f * velNorm);
+            v.dropSlapGain = clack1Gain * (0.65f + 0.45f * velNorm);
+            v.dropEdgeGain = clack2Gain * (0.55f + 0.55f * velNorm);
+            v.tapBounceDelaySec = std::clamp(0.0022f + std::abs(nextNoise()) * 0.0014f * varScale, 0.0015f, 0.0040f);
+            v.tapBounceGain = microBounceGain * (0.60f + 0.50f * velNorm);
+
+            v.biquad1.c = makeBandpass(std::clamp(bodyFreqHz * diePitch * (1.0f + nextNoise() * 0.07f * varScale), 130.0f, 900.0f), bodyQ, sr);
+            v.biquad2.c = makeBandpass(std::clamp(clack1Hz * diePitch * (1.0f + nextNoise() * 0.05f * varScale), 650.0f, 4200.0f), clackQ, sr);
+            v.biquad3.c = makeBandpass(std::clamp(clack2Hz * diePitch * (1.0f + nextNoise() * 0.06f * varScale), 1200.0f, 7500.0f), clackQ * 1.1f, sr);
+            // Cascaded 4-pole (24 dB/oct) surface damping lowpass
+            v.biquad4.c = makeLowpass(finalLpHz, 0.707f, sr);
+            v.biquad5.c = makeLowpass(finalLpHz, 0.707f, sr);
+
+            allocateVoice(v);
+            break;
+        }
+
+        case FoleySound::DiceCollide: {
+            // Surface-independent die-to-die acrylic/resin clack:
+            // Bypasses tabletop feltDampingCutoff so plastic-on-plastic kisses stay crisp on velvet
+            tapAlternator_++;
+            const float velNorm = std::clamp(intensity, 0.08f, 1.0f);
+            const float pitchCycle = (static_cast<float>((tapAlternator_ * 3) % 7) - 3.0f) * 0.030f;
+            const float clackPitch = std::clamp((1.0f + (pitchCycle + nextNoise() * 0.06f) * varScale) * trigPitch, 0.65f, 1.75f);
+
+            Voice v{};
+            v.reset();
+            v.active = true;
+            v.type = VoiceType::DiceCollide;
+            v.soundId = FoleySound::DiceCollide;
+            v.intensity = velNorm * (1.0f + nextNoise() * 0.08f * varScale);
+            v.pitchMod = clackPitch;
+            v.pan = std::clamp(pan + nextNoise() * 0.025f * varScale, -1.0f, 1.0f);
+            v.continuousIdx = static_cast<float>(nextRng() % kNoiseBufferSize);
+            v.velvetIdx = static_cast<float>(nextRng() % kNoiseBufferSize);
+            v.velvetPlaybackRate = std::clamp(clackPitch * (1.0f + nextNoise() * 0.07f * varScale), 0.78f, 1.42f);
+
+            v.tapLengthScale = std::clamp((0.84f + 0.24f * velNorm) * (1.0f + nextNoise() * 0.08f * varScale), 0.65f, 1.25f);
+            v.durationSec = std::clamp(0.028f * v.tapLengthScale, 0.018f, 0.042f);
+            v.tapBounceDelaySec = std::clamp(0.0017f + std::abs(nextNoise()) * 0.0009f * varScale, 0.0012f, 0.0030f);
+            v.tapBounceGain = 0.18f * (0.65f + 0.35f * velNorm);
+
+            v.biquad1.c = makeBandpass(std::clamp(1850.0f * clackPitch * (1.0f + nextNoise() * 0.04f * varScale), 1000.0f, 4200.0f), 4.2f, sr);
+            v.biquad2.c = makeBandpass(std::clamp(3250.0f * clackPitch * (1.0f + nextNoise() * 0.04f * varScale), 1800.0f, 6800.0f), 5.0f, sr);
+            v.biquad3.c = makeBandpass(std::clamp(4950.0f * clackPitch * (1.0f + nextNoise() * 0.05f * varScale), 2600.0f, 9200.0f), 3.6f, sr);
+            v.biquad4.c = makeLowpass(640.0f * clackPitch, 0.707f, sr); // Tight resin body weight
+            v.biquad5.c = makeLowpass(std::clamp(7400.0f + velNorm * 2400.0f, 6000.0f, 10500.0f), 0.707f, sr); // Smooth top ceiling
+
+            allocateVoice(v);
+            break;
+        }
     }
 }
 
@@ -1348,27 +1610,15 @@ void AudioFoleyEngine::mixSamples(float* outInterleavedStereo, uint32_t frameCou
         return;
     }
     const float masterVol = masterVolume_.load(std::memory_order_relaxed);
-    const float ambVol = masterVol * ambienceVolume_.load(std::memory_order_relaxed);
     const auto& bank = soundBanks_[activeBankIndex_.load(std::memory_order_acquire)];
     const auto& pp = bank.physicalParams;
 
     const bool hasVelvet = !velvetNoiseBuffer_.empty();
     const bool hasContinuous = !continuousNoiseBuffer_.empty();
 
-    // Sync space acoustics (open-air EQ + sparse early-reflection FIR) only when ambience or sample rate changes
-    const uint32_t curAmbGen = ambienceGeneration_.load(std::memory_order_acquire);
-    const bool curAmbEnabled = ambienceEnabled_.load(std::memory_order_acquire);
-    if (curAmbGen != lastAcousticGen_ || curAmbEnabled != lastAcousticEnabled_ || std::abs(sr - lastAcousticSampleRate_) > 1.0f) {
-        if (curAmbEnabled) {
-            const auto& env = ambienceBanks_[activeAmbienceBankIdx_.load(std::memory_order_acquire)];
-            SpaceAcousticProfile prof = env.acoustics.hasExplicitOverride ? env.acoustics : inferSpaceAcoustics(env.id);
-            rebuildSpaceAcoustics(prof, sr);
-        } else {
-            SpaceAcousticProfile neutral{};
-            rebuildSpaceAcoustics(neutral, sr);
-        }
-        lastAcousticGen_ = curAmbGen;
-        lastAcousticEnabled_ = curAmbEnabled;
+    if (std::abs(sr - lastAcousticSampleRate_) > 1.0f) {
+        SpaceAcousticProfile neutral{};
+        rebuildSpaceAcoustics(neutral, sr);
         lastAcousticSampleRate_ = sr;
     }
 
@@ -1387,8 +1637,6 @@ void AudioFoleyEngine::mixSamples(float* outInterleavedStereo, uint32_t frameCou
     }
     if (activeCount == 0 && earlyReflTailSamples_ == 0) {
         std::fill_n(outInterleavedStereo, frameCount * 2, 0.0f);
-        mixAmbience(outInterleavedStereo, frameCount, sr, ambVol);
-        mixVoiceWav(outInterleavedStereo, frameCount);
         return;
     }
 
@@ -1916,6 +2164,93 @@ void AudioFoleyEngine::mixSamples(float* outInterleavedStereo, uint32_t frameCou
                         sample = (body * 0.65f + edge * 0.35f) * env * 0.24f * v.intensity;
                         break;
                     }
+
+                    case VoiceType::DiceImpact: {
+                        // 3-layer rigid-body die impact with cascaded 24 dB/oct surface compliance lowpass
+                        float pink = nextNoise();
+                        if (hasContinuous) {
+                            size_t cIdx = static_cast<size_t>(v.continuousIdx) % kNoiseBufferSize;
+                            pink = continuousNoiseBuffer_[cIdx] * 3.2f;
+                            v.continuousIdx += 1.0f;
+                        }
+                        float velvet = pink * 0.5f;
+                        if (hasVelvet) {
+                            size_t vIdx = static_cast<size_t>(v.velvetIdx) % kNoiseBufferSize;
+                            velvet = velvetNoiseBuffer_[vIdx];
+                            v.velvetIdx += v.velvetPlaybackRate;
+                            if (v.velvetIdx >= static_cast<float>(kNoiseBufferSize)) v.velvetIdx -= static_cast<float>(kNoiseBufferSize);
+                        }
+
+                        const float lenScale = v.tapLengthScale;
+
+                        // Layer 1: Deep table-coupling thud (bypasses upper surface LPF so velvet stays weighty)
+                        v.dropFreq = std::max(32.0f, v.dropFreq * v.dropFreqStep);
+                        v.phaseSine += v.dropFreq * dt;
+                        if (v.phaseSine >= 1.0f) v.phaseSine -= 1.0f;
+                        const float thudAtt = std::min(1.0f, v.ageSec / 0.0010f);
+                        const float thudEnv = thudAtt * std::exp(-v.ageSec / (0.0135f * lenScale));
+                        const float thudOut = std::sin(v.phaseSine * kTwoPi) * v.dropThudGain * thudEnv;
+
+                        // Layer 2: Low-mid die mass / body knock
+                        const float bodyAtt = std::min(1.0f, v.ageSec / 0.0006f);
+                        const float bodyEnv = bodyAtt * std::exp(-v.ageSec / (0.0058f * lenScale));
+                        const float bodyOut = v.biquad1.process(pink) * v.dropKnockGain * bodyEnv;
+
+                        // Layer 3: Rigid resin contact modal clack (instant contact, optional hard-surface micro-bounce)
+                        const float clackAtt = std::min(1.0f, v.ageSec / 0.00025f);
+                        float clackEnv = std::exp(-v.ageSec / (0.0024f * lenScale));
+                        if (v.tapBounceGain > 0.01f && v.ageSec >= v.tapBounceDelaySec) {
+                            const float bAge = v.ageSec - v.tapBounceDelaySec;
+                            clackEnv += v.tapBounceGain * std::exp(-bAge / (0.0014f * lenScale));
+                        }
+                        clackEnv *= clackAtt;
+
+                        const float exc = pink * 0.55f + velvet * 0.85f;
+                        const float clackOut = (v.biquad2.process(exc) * v.dropSlapGain
+                                              + v.biquad3.process(exc) * v.dropEdgeGain) * clackEnv;
+
+                        // Master cascaded 4-pole (24 dB/oct) surface damping lowpass on upper layers
+                        const float dampedUpper = v.biquad5.process(v.biquad4.process(bodyOut + clackOut));
+
+                        sample = (thudOut + dampedUpper) * v.intensity * 1.15f;
+                        break;
+                    }
+
+                    case VoiceType::DiceCollide: {
+                        // Surface-independent die-to-die resin/acrylic clack
+                        float pink = nextNoise();
+                        if (hasContinuous) {
+                            size_t cIdx = static_cast<size_t>(v.continuousIdx) % kNoiseBufferSize;
+                            pink = continuousNoiseBuffer_[cIdx] * 2.2f;
+                            v.continuousIdx += 1.0f;
+                        }
+                        float velvet = pink * 0.6f;
+                        if (hasVelvet) {
+                            size_t vIdx = static_cast<size_t>(v.velvetIdx) % kNoiseBufferSize;
+                            velvet = velvetNoiseBuffer_[vIdx];
+                            v.velvetIdx += v.velvetPlaybackRate;
+                            if (v.velvetIdx >= static_cast<float>(kNoiseBufferSize)) v.velvetIdx -= static_cast<float>(kNoiseBufferSize);
+                        }
+
+                        const float lenScale = v.tapLengthScale;
+                        const float att = std::min(1.0f, v.ageSec / 0.0002f);
+                        float env = std::exp(-v.ageSec / (0.0022f * lenScale));
+                        if (v.ageSec >= v.tapBounceDelaySec) {
+                            const float bAge = v.ageSec - v.tapBounceDelaySec;
+                            env += v.tapBounceGain * std::exp(-bAge / (0.0012f * lenScale));
+                        }
+                        env *= att;
+
+                        const float exc = pink * 0.45f + velvet * 1.15f;
+                        const float m1 = v.biquad1.process(exc) * 0.95f;
+                        const float m2 = v.biquad2.process(exc) * 1.10f;
+                        const float m3 = v.biquad3.process(exc) * 0.55f;
+                        const float massBody = v.biquad4.process(pink) * 0.42f * att * std::exp(-v.ageSec / (0.0028f * lenScale));
+
+                        const float clack = v.biquad5.process((m1 + m2 + m3) * env + massBody);
+                        sample = clack * v.intensity * 1.05f;
+                        break;
+                    }
                 }
             }
 
@@ -1982,766 +2317,6 @@ void AudioFoleyEngine::mixSamples(float* outInterleavedStereo, uint32_t frameCou
         outInterleavedStereo[f * 2 + 0] = mixL;
         outInterleavedStereo[f * 2 + 1] = mixR;
     }
-
-    mixAmbience(outInterleavedStereo, frameCount, sr, ambVol);
-    mixVoiceWav(outInterleavedStereo, frameCount);
-}
-
-bool AudioFoleyEngine::playVoiceWav(const std::string& wavPath, float gain) {
-    if (wavPath.empty()) return false;
-    ma_decoder_config decCfg = ma_decoder_config_init(ma_format_f32, 2, 48000);
-    ma_decoder decoder{};
-    if (ma_decoder_init_file(wavPath.c_str(), &decCfg, &decoder) != MA_SUCCESS) {
-        return false;
-    }
-
-    ma_uint64 totalFrames = 0;
-    ma_decoder_get_length_in_pcm_frames(&decoder, &totalFrames);
-    std::vector<float> decoded;
-    if (totalFrames > 0) {
-        decoded.resize(static_cast<size_t>(totalFrames) * 2);
-        ma_uint64 framesRead = 0;
-        ma_decoder_read_pcm_frames(&decoder, decoded.data(), totalFrames, &framesRead);
-        decoded.resize(static_cast<size_t>(framesRead) * 2);
-    } else {
-        std::vector<float> chunk(8192 * 2);
-        for (;;) {
-            ma_uint64 framesRead = 0;
-            ma_result res = ma_decoder_read_pcm_frames(&decoder, chunk.data(), 8192, &framesRead);
-            if (framesRead > 0) {
-                decoded.insert(decoded.end(), chunk.begin(), chunk.begin() + static_cast<size_t>(framesRead) * 2);
-            }
-            if (res != MA_SUCCESS || framesRead == 0) break;
-        }
-    }
-    ma_decoder_uninit(&decoder);
-    if (decoded.empty()) return false;
-
-    std::lock_guard<std::mutex> lk(voiceWavMutex_);
-    voiceWavStereo_ = std::move(decoded);
-    voiceWavCursor_ = 0;
-    voiceWavGain_ = std::clamp(gain, 0.0f, 2.0f);
-    voiceWavPlaying_ = true;
-    return true;
-}
-
-void AudioFoleyEngine::stopVoiceWav() {
-    std::lock_guard<std::mutex> lk(voiceWavMutex_);
-    voiceWavPlaying_ = false;
-    voiceWavCursor_ = 0;
-}
-
-void AudioFoleyEngine::mixVoiceWav(float* outInterleavedStereo, uint32_t frameCount) noexcept {
-    std::unique_lock<std::mutex> lk(voiceWavMutex_, std::try_to_lock);
-    if (!lk.owns_lock() || !voiceWavPlaying_ || voiceWavStereo_.empty()) return;
-
-    const size_t totalFrames = voiceWavStereo_.size() / 2;
-    for (uint32_t f = 0; f < frameCount; ++f) {
-        if (voiceWavCursor_ >= totalFrames) {
-            voiceWavPlaying_ = false;
-            break;
-        }
-        const float l = voiceWavStereo_[voiceWavCursor_ * 2 + 0] * voiceWavGain_;
-        const float r = voiceWavStereo_[voiceWavCursor_ * 2 + 1] * voiceWavGain_;
-        outInterleavedStereo[f * 2 + 0] = std::clamp(outInterleavedStereo[f * 2 + 0] + l, -0.96f, 0.96f);
-        outInterleavedStereo[f * 2 + 1] = std::clamp(outInterleavedStereo[f * 2 + 1] + r, -0.96f, 0.96f);
-        ++voiceWavCursor_;
-    }
-}
-
-bool AudioFoleyEngine::loadFromEatsScript(const std::string& script) {
-    if (script.empty()) return false;
-
-    uint32_t inactiveIdx = 1 - activeBankIndex_.load(std::memory_order_relaxed);
-    FoleySoundBank& targetBank = soundBanks_[inactiveIdx];
-    // Start from a clean default baseline so custom DSP overrides or embedded samples
-    // from a previously loaded pack do not leak into the new soundpack.
-    populateDefaultBank(targetBank);
-
-    auto parseDev = [](const eatsbits::eatscript::Value& val, float defBase, float defDev) -> std::pair<float, float> {
-        if (val.isNumber()) {
-            return { val.asFloat(defBase), defDev };
-        }
-        if (val.isDict()) {
-            float b = val.hasKey("base") ? val.get("base").asFloat(defBase) : defBase;
-            float d = val.hasKey("dev") ? val.get("dev").asFloat(defDev) : defDev;
-            return { b, d };
-        }
-        return { defBase, defDev };
-    };
-
-    auto mapSoundName = [](const std::string& name) -> uint16_t {
-        std::string lower;
-        for (char c : name) lower += static_cast<char>(std::tolower(c));
-        if (lower == "snap" || lower == "tap" || lower == "cardsnap" || lower == "card_snap" || lower == "cardtap" || lower == "card_tap" || lower == "woodclick" || lower == "wood_click") return FoleySound::Snap;
-        if (lower == "deal" || lower == "cardslide" || lower == "card_deal" || lower == "card_deal_series" || lower == "deal_series" || lower == "single" || lower == "card_single") return FoleySound::Deal;
-        if (lower == "place" || lower == "drop" || lower == "cardplace" || lower == "card_place" || lower == "carddrop" || lower == "card_drop" || lower == "authentic_place") return FoleySound::Place;
-        if (lower == "shuffle" || lower == "deckshuffle" || lower == "deck_shuffle" || lower == "riffle") return FoleySound::Shuffle;
-        if (lower == "texas_pitch" || lower == "texaspitch" || lower == "flurry" || lower == "deal_flurry") return FoleySound::TexasPitch;
-        if (lower == "flip" || lower == "turnover") return FoleySound::Flip;
-        if (lower == "slide" || lower == "sweep") return FoleySound::Slide;
-        if (lower == "drag" || lower == "carddrag" || lower == "card_drag") return FoleySound::Drag;
-        if (lower == "spectre" || lower == "spectrewhisper" || lower == "spectre_whisper") return FoleySound::SpectreWhisper;
-        return 0xFFFF;
-    };
-
-    eatsbits::eatscript::Evaluator evaluator;
-
-    auto defineSoundFn = [&](const std::vector<eatsbits::eatscript::Value>& args,
-                             const std::map<std::string, eatsbits::eatscript::Value>&) -> eatsbits::eatscript::Value {
-        if (args.empty()) return eatsbits::eatscript::Value(false);
-        std::string soundName;
-        uint16_t sId = 0xFFFF;
-        if (args[0].isString()) {
-            soundName = args[0].asString();
-            sId = mapSoundName(soundName);
-        } else if (args[0].isNumber()) {
-            sId = static_cast<uint16_t>(args[0].asInt());
-        }
-
-        const eatsbits::eatscript::Value* opts = nullptr;
-        if (args.size() > 1 && args[1].isDict()) {
-            opts = &args[1];
-        }
-        if (!opts) return eatsbits::eatscript::Value(false);
-
-        FoleySoundDef soundDef{};
-        soundDef.name = soundName;
-        soundDef.soundId = sId;
-        soundDef.isCustom = true;
-
-        if (opts->hasKey("duration")) {
-            auto [b, d] = parseDev(opts->get("duration"), 0.060f, 0.10f);
-            soundDef.durationBase = b;
-            soundDef.durationDev = d;
-        }
-        if (opts->hasKey("gain") || opts->hasKey("volume")) {
-            auto [b, d] = parseDev(opts->hasKey("gain") ? opts->get("gain") : opts->get("volume"), 1.0f, 0.05f);
-            soundDef.gainBase = b;
-            soundDef.gainDev = d;
-        }
-        if (opts->hasKey("pan")) {
-            auto [b, d] = parseDev(opts->get("pan"), 0.0f, 0.05f);
-            soundDef.panBase = b;
-            soundDef.panDev = d;
-        }
-
-        // Parse modal resonators (modes, peel_friction, landing)
-        if (opts->hasKey("modes") && opts->get("modes").isList()) {
-            const auto& modeList = opts->get("modes").listVal;
-            soundDef.hasModalResonators = true;
-            soundDef.numModes = std::min<size_t>(modeList.size(), 4);
-            for (size_t i = 0; i < soundDef.numModes; ++i) {
-                const auto& mVal = modeList[i];
-                if (!mVal.isDict()) continue;
-                auto& mDef = soundDef.modes[i];
-
-                if (mVal.hasKey("freq") || mVal.hasKey("freq_base")) {
-                    const auto& fKey = mVal.hasKey("freq") ? mVal.get("freq") : mVal.get("freq_base");
-                    auto [b, d] = parseDev(fKey, 2600.0f, 0.05f);
-                    mDef.freqBase = b;
-                    mDef.freqDev = d;
-                }
-                if (mVal.hasKey("freq_dev")) {
-                    mDef.freqDev = mVal.get("freq_dev").asFloat(0.05f);
-                }
-
-                if (mVal.hasKey("decay") || mVal.hasKey("decay_base")) {
-                    const auto& dKey = mVal.hasKey("decay") ? mVal.get("decay") : mVal.get("decay_base");
-                    auto [b, d] = parseDev(dKey, 0.015f, 0.08f);
-                    mDef.decayBase = b;
-                    mDef.decayDev = d;
-                }
-                if (mVal.hasKey("decay_dev")) {
-                    mDef.decayDev = mVal.get("decay_dev").asFloat(0.08f);
-                }
-
-                if (mVal.hasKey("gain") || mVal.hasKey("weight")) {
-                    mDef.gain = mVal.hasKey("gain") ? mVal.get("gain").asFloat(1.0f) : mVal.get("weight").asFloat(1.0f);
-                }
-                if (mVal.hasKey("q") || mVal.hasKey("resonance")) {
-                    mDef.q = mVal.hasKey("q") ? mVal.get("q").asFloat(10.0f) : mVal.get("resonance").asFloat(10.0f);
-                }
-            }
-
-            if (opts->hasKey("peel_friction") && opts->get("peel_friction").isDict()) {
-                const auto& pDict = opts->get("peel_friction");
-                if (pDict.hasKey("duration") || pDict.hasKey("duration_base")) {
-                    auto [b, d] = parseDev(pDict.hasKey("duration") ? pDict.get("duration") : pDict.get("duration_base"), 0.016f, 0.20f);
-                    soundDef.peelFriction.durationBase = b;
-                    soundDef.peelFriction.durationDev = d;
-                }
-                if (pDict.hasKey("duration_dev")) soundDef.peelFriction.durationDev = pDict.get("duration_dev").asFloat(0.20f);
-                if (pDict.hasKey("filter_cutoff") || pDict.hasKey("cutoff")) {
-                    soundDef.peelFriction.filterCutoff = pDict.hasKey("filter_cutoff") ? pDict.get("filter_cutoff").asFloat(7200.0f)
-                                                                                      : pDict.get("cutoff").asFloat(7200.0f);
-                }
-                if (pDict.hasKey("gain") || pDict.hasKey("gain_base")) {
-                    soundDef.peelFriction.gainBase = pDict.hasKey("gain") ? pDict.get("gain").asFloat(0.35f)
-                                                                          : pDict.get("gain_base").asFloat(0.35f);
-                }
-            }
-
-            if (opts->hasKey("landing") && opts->get("landing").isDict()) {
-                const auto& lDict = opts->get("landing");
-                if (lDict.hasKey("delay") || lDict.hasKey("delay_base")) {
-                    auto [b, d] = parseDev(lDict.hasKey("delay") ? lDict.get("delay") : lDict.get("delay_base"), 0.024f, 0.20f);
-                    soundDef.landing.delayBase = b;
-                    soundDef.landing.delayDev = d;
-                }
-                if (lDict.hasKey("delay_dev")) soundDef.landing.delayDev = lDict.get("delay_dev").asFloat(0.20f);
-                if (lDict.hasKey("thud_frequency") || lDict.hasKey("freq")) {
-                    soundDef.landing.thudFreq = lDict.hasKey("thud_frequency") ? lDict.get("thud_frequency").asFloat(320.0f)
-                                                                               : lDict.get("freq").asFloat(320.0f);
-                }
-                if (lDict.hasKey("gain") || lDict.hasKey("gain_base")) {
-                    soundDef.landing.gainBase = lDict.hasKey("gain") ? lDict.get("gain").asFloat(0.50f)
-                                                                     : lDict.get("gain_base").asFloat(0.50f);
-                }
-                if (lDict.hasKey("double_tap_chance")) soundDef.landing.doubleTapChance = lDict.get("double_tap_chance").asFloat(0.45f);
-                if (lDict.hasKey("double_tap_split")) soundDef.landing.doubleTapSplit = lDict.get("double_tap_split").asFloat(0.011f);
-            }
-        }
-
-        if (opts->hasKey("layers") && opts->get("layers").isList()) {
-            const auto& layerList = opts->get("layers").listVal;
-            soundDef.numLayers = std::min(layerList.size(), kMaxLayersPerSound);
-            for (size_t i = 0; i < soundDef.numLayers; ++i) {
-                const auto& lVal = layerList[i];
-                if (!lVal.isDict()) continue;
-                auto& layer = soundDef.layers[i];
-
-                // Generator
-                std::string genStr = lVal.hasKey("generator") ? lVal.get("generator").asString()
-                                                              : (lVal.hasKey("type") ? lVal.get("type").asString() : "noise");
-                for (char& c : genStr) c = static_cast<char>(std::tolower(c));
-                if (genStr == "sine") layer.generator = FoleyGenerator::Sine;
-                else if (genStr == "triangle" || genStr == "tri") layer.generator = FoleyGenerator::Triangle;
-                else if (genStr == "square" || genStr == "pulse") layer.generator = FoleyGenerator::Square;
-                else if (genStr == "saw" || genStr == "sawtooth") layer.generator = FoleyGenerator::Saw;
-                else layer.generator = FoleyGenerator::Noise;
-
-                if (lVal.hasKey("duty")) layer.dutyCycle = std::clamp(lVal.get("duty").asFloat(0.5f), 0.05f, 0.95f);
-
-                // Pitch / Frequency
-                if (lVal.hasKey("freq")) {
-                    auto [b, d] = parseDev(lVal.get("freq"), 440.0f, 0.05f);
-                    layer.freqStartBase = layer.freqEndBase = b;
-                    layer.freqStartDev = layer.freqEndDev = d;
-                }
-                if (lVal.hasKey("freq_start")) {
-                    auto [b, d] = parseDev(lVal.get("freq_start"), 440.0f, 0.05f);
-                    layer.freqStartBase = b;
-                    layer.freqStartDev = d;
-                }
-                if (lVal.hasKey("freq_end")) {
-                    auto [b, d] = parseDev(lVal.get("freq_end"), layer.freqStartBase, 0.05f);
-                    layer.freqEndBase = b;
-                    layer.freqEndDev = d;
-                }
-
-                // Filter
-                if (lVal.hasKey("filter") && lVal.get("filter").isDict()) {
-                    const auto& fDict = lVal.get("filter");
-                    std::string fType = fDict.hasKey("type") ? fDict.get("type").asString() : "lowpass";
-                    for (char& c : fType) c = static_cast<char>(std::tolower(c));
-                    if (fType == "lowpass" || fType == "lp") layer.filter = FoleyFilter::Lowpass;
-                    else if (fType == "highpass" || fType == "hp") layer.filter = FoleyFilter::Highpass;
-                    else if (fType == "bandpass" || fType == "bp") layer.filter = FoleyFilter::Bandpass;
-                    else layer.filter = FoleyFilter::None;
-
-                    if (fDict.hasKey("cutoff") || fDict.hasKey("freq")) {
-                        auto [b, d] = parseDev(fDict.hasKey("cutoff") ? fDict.get("cutoff") : fDict.get("freq"), 1000.0f, 0.06f);
-                        layer.filterCutoffBase = b;
-                        layer.filterCutoffDev = d;
-                    }
-                    if (fDict.hasKey("q") || fDict.hasKey("resonance")) {
-                        auto [b, d] = parseDev(fDict.hasKey("q") ? fDict.get("q") : fDict.get("resonance"), 1.0f, 0.05f);
-                        layer.filterQBase = b;
-                        layer.filterQDev = d;
-                    }
-                }
-
-                // Envelope
-                if (lVal.hasKey("env")) {
-                    if (lVal.get("env").isString()) {
-                        std::string eStr = lVal.get("env").asString();
-                        for (char& c : eStr) c = static_cast<char>(std::tolower(c));
-                        if (eStr == "sine" || eStr == "halfsine") layer.envelope = FoleyEnvelope::HalfSine;
-                        else if (eStr == "punch" || eStr == "sub") layer.envelope = FoleyEnvelope::PunchSub;
-                        else if (eStr == "linear") layer.envelope = FoleyEnvelope::LinearDecay;
-                        else if (eStr == "attack_release" || eStr == "ar") layer.envelope = FoleyEnvelope::AttackRelease;
-                        else layer.envelope = FoleyEnvelope::Exponential;
-                    } else if (lVal.get("env").isDict()) {
-                        const auto& eDict = lVal.get("env");
-                        if (eDict.hasKey("attack")) layer.attackSec = eDict.get("attack").asFloat(0.005f);
-                        if (eDict.hasKey("decay")) layer.decayRate = eDict.get("decay").asFloat(2.0f);
-                        if (eDict.hasKey("curve")) {
-                            std::string cStr = eDict.get("curve").asString();
-                            for (char& c : cStr) c = static_cast<char>(std::tolower(c));
-                            if (cStr == "sine") layer.envelope = FoleyEnvelope::HalfSine;
-                            else if (cStr == "punch") layer.envelope = FoleyEnvelope::PunchSub;
-                            else if (cStr == "linear") layer.envelope = FoleyEnvelope::LinearDecay;
-                            else layer.envelope = FoleyEnvelope::AttackRelease;
-                        }
-                    }
-                }
-                if (lVal.hasKey("decay")) {
-                    layer.decayRate = lVal.get("decay").asFloat(2.0f);
-                }
-                if (lVal.hasKey("attack")) {
-                    layer.attackSec = lVal.get("attack").asFloat(0.005f);
-                    layer.envelope = FoleyEnvelope::AttackRelease;
-                }
-
-                // Weight / Gain
-                if (lVal.hasKey("gain") || lVal.hasKey("weight") || lVal.hasKey("layer_weight")) {
-                    const auto& wVal = lVal.hasKey("gain") ? lVal.get("gain")
-                                                           : (lVal.hasKey("weight") ? lVal.get("weight") : lVal.get("layer_weight"));
-                    auto [b, d] = parseDev(wVal, 1.0f, 0.08f);
-                    layer.weightBase = b;
-                    layer.weightDev = d;
-                }
-            }
-        }
-
-        if (sId < FoleySound::MaxCoreSounds) {
-            if (soundDef.numLayers == 0 && !soundDef.hasModalResonators) {
-                // Parameter-only override: preserve built-in physical routine while applying gain/pan/duration
-                auto& dst = targetBank.coreSounds[sId];
-                if (opts->hasKey("duration")) { dst.durationBase = soundDef.durationBase; dst.durationDev = soundDef.durationDev; }
-                if (opts->hasKey("gain") || opts->hasKey("volume")) { dst.gainBase = soundDef.gainBase; dst.gainDev = soundDef.gainDev; }
-                if (opts->hasKey("pan")) { dst.panBase = soundDef.panBase; dst.panDev = soundDef.panDev; }
-            } else {
-                targetBank.coreSounds[sId] = soundDef;
-            }
-        } else {
-            bool found = false;
-            for (auto& cs : targetBank.customSounds) {
-                if (cs.name == soundName) {
-                    cs = soundDef;
-                    found = true;
-                    break;
-                }
-            }
-            if (!found) targetBank.customSounds.push_back(soundDef);
-        }
-        return eatsbits::eatscript::Value(true);
-    };
-
-    auto defineSeqFn = [&](const std::vector<eatsbits::eatscript::Value>& args,
-                           const std::map<std::string, eatsbits::eatscript::Value>&) -> eatsbits::eatscript::Value {
-        if (args.empty()) return eatsbits::eatscript::Value(false);
-        std::string seqName = args[0].asString();
-        uint16_t seqId = mapSoundName(seqName);
-
-        const eatsbits::eatscript::Value* opts = nullptr;
-        if (args.size() > 1 && args[1].isDict()) {
-            opts = &args[1];
-        }
-        if (!opts) return eatsbits::eatscript::Value(false);
-
-        FoleySequenceDef seq{};
-        seq.name = seqName;
-        seq.sequenceId = seqId;
-        seq.isCustom = true;
-
-        if (opts->hasKey("flips") && opts->get("flips").isDict()) {
-            const auto& fDict = opts->get("flips");
-            if (fDict.hasKey("count")) {
-                if (fDict.get("count").isNumber()) {
-                    seq.minFlips = seq.maxFlips = fDict.get("count").asInt();
-                } else if (fDict.get("count").isDict()) {
-                    seq.minFlips = fDict.get("count").get("min").asInt(6);
-                    seq.maxFlips = fDict.get("count").get("max").asInt(8);
-                }
-            }
-            if (fDict.hasKey("min_count")) seq.minFlips = fDict.get("min_count").asInt(6);
-            if (fDict.hasKey("max_count")) seq.maxFlips = fDict.get("max_count").asInt(8);
-
-            if (fDict.hasKey("base_gap")) seq.baseGapSec = fDict.get("base_gap").asFloat(0.056f);
-            if (fDict.hasKey("gap_jitter")) seq.gapDev = fDict.get("gap_jitter").asFloat(0.15f);
-
-            if (fDict.hasKey("deal_to_place_delay")) {
-                auto [b, d] = parseDev(fDict.get("deal_to_place_delay"), 0.036f, 0.10f);
-                seq.dealToPlaceDelaySec = b;
-                seq.dealToPlaceDelayDev = d;
-            }
-
-            if (fDict.hasKey("double_drop_chance")) seq.doubleDropChance = fDict.get("double_drop_chance").asFloat(0.25f);
-            if (fDict.hasKey("double_drop_delay") && fDict.get("double_drop_delay").isDict()) {
-                seq.doubleDropMinSec = fDict.get("double_drop_delay").get("min").asFloat(0.008f);
-                seq.doubleDropMaxSec = fDict.get("double_drop_delay").get("max").asFloat(0.014f);
-            }
-
-            if (fDict.hasKey("stereo_alternation")) seq.stereoAlternation = fDict.get("stereo_alternation").asFloat(0.12f);
-        }
-
-        if (opts->hasKey("intro_sound")) {
-            seq.introSoundId = mapSoundName(opts->get("intro_sound").asString());
-        }
-        if (opts->hasKey("intro_gain")) seq.introGain = opts->get("intro_gain").asFloat(0.90f);
-
-        if (opts->hasKey("interspersed_sweeps") && opts->get("interspersed_sweeps").isDict()) {
-            const auto& swDict = opts->get("interspersed_sweeps");
-            if (swDict.hasKey("chance")) seq.interspersedChance = swDict.get("chance").asFloat(0.40f);
-            if (swDict.hasKey("max_sweeps")) seq.interspersedMaxCount = swDict.get("max_sweeps").asInt(3);
-        }
-
-        if (seqId < FoleySound::MaxCoreSounds) {
-            targetBank.coreSequences[seqId] = seq;
-        } else {
-            targetBank.customSequences.push_back(seq);
-        }
-        return eatsbits::eatscript::Value(true);
-    };
-
-    auto setVarianceFn = [&](const std::vector<eatsbits::eatscript::Value>& args,
-                             const std::map<std::string, eatsbits::eatscript::Value>&) -> eatsbits::eatscript::Value {
-        if (!args.empty() && args[0].isNumber()) {
-            targetBank.masterVariance = std::clamp(args[0].asFloat(1.0f), 0.0f, 3.0f);
-            return eatsbits::eatscript::Value(true);
-        }
-        return eatsbits::eatscript::Value(false);
-    };
-
-    auto setVolumeFn = [&](const std::vector<eatsbits::eatscript::Value>& args,
-                           const std::map<std::string, eatsbits::eatscript::Value>&) -> eatsbits::eatscript::Value {
-        if (!args.empty() && args[0].isNumber()) {
-            setMasterVolume(args[0].asFloat(0.85f));
-            return eatsbits::eatscript::Value(true);
-        }
-        return eatsbits::eatscript::Value(false);
-    };
-
-    auto setPhysicalParamsFn = [&](const std::vector<eatsbits::eatscript::Value>& args,
-                                   const std::map<std::string, eatsbits::eatscript::Value>&) -> eatsbits::eatscript::Value {
-        if (!args.empty() && args[0].isDict()) {
-            const auto& d = args[0];
-            auto& p = targetBank.physicalParams;
-            if (d.hasKey("velvet_density")) p.velvetDensity = d.get("velvet_density").asFloat(p.velvetDensity);
-            if (d.hasKey("edge_snap")) p.edgeSnapCrispness = d.get("edge_snap").asFloat(p.edgeSnapCrispness);
-            if (d.hasKey("air_boost")) p.airBoostDb = d.get("air_boost").asFloat(p.airBoostDb);
-            if (d.hasKey("comb_delay")) p.combDelayTime = d.get("comb_delay").asFloat(p.combDelayTime);
-            if (d.hasKey("felt_damping")) p.feltDampingCutoff = d.get("felt_damping").asFloat(p.feltDampingCutoff);
-            if (d.hasKey("card_rigidity")) p.cardRigidityFreq = d.get("card_rigidity").asFloat(p.cardRigidityFreq);
-            if (d.hasKey("flanger_depth")) p.flangerDepth = d.get("flanger_depth").asFloat(p.flangerDepth);
-            if (d.hasKey("flanger_rate")) p.flangerRate = d.get("flanger_rate").asFloat(p.flangerRate);
-            if (d.hasKey("flanger_feedback")) p.flangerFeedback = d.get("flanger_feedback").asFloat(p.flangerFeedback);
-            regenerateVelvetBuffer(p.velvetDensity);
-            return eatsbits::eatscript::Value(true);
-        }
-        return eatsbits::eatscript::Value(false);
-    };
-
-    auto applyPresetFn = [&](const std::vector<eatsbits::eatscript::Value>& args,
-                             const std::map<std::string, eatsbits::eatscript::Value>&) -> eatsbits::eatscript::Value {
-        if (!args.empty() && args[0].isString()) {
-            std::string name = args[0].asString();
-            std::string lower;
-            for (char c : name) lower += static_cast<char>(std::tolower(c));
-            auto& p = targetBank.physicalParams;
-            if (lower == "casino" || lower == "casino_baize" || lower == "default") {
-                p = {4200.0f, 0.85f, 5.0f, 0.00018f, 7500.0f, 3200.0f, 0.0f, 1.5f, 0.30f};
-            } else if (lower == "glass" || lower == "crystal") {
-                loadFromEatsFile("sounds/glass_crystal.eats");
-                return eatsbits::eatscript::Value(true);
-            } else if (lower == "plastic" || lower == "copag" || lower == "copag_plastic") {
-                p = {6000.0f, 1.40f, 9.0f, 0.00009f, 13500.0f, 4800.0f, 0.0f, 1.5f, 0.30f};
-            } else if (lower == "bicycle" || lower == "vintage_bicycle" || lower == "paper") {
-                p = {2200.0f, 0.70f, -1.5f, 0.00026f, 4800.0f, 2350.0f, 0.0f, 1.5f, 0.30f};
-            } else if (lower == "futuristic" || lower == "cyberdeck" || lower == "scifi") {
-                p = {4800.0f, 1.15f, 8.5f, 0.00035f, 12500.0f, 4200.0f, 0.00055f, 1.8f, 0.38f};
-            }
-            regenerateVelvetBuffer(p.velvetDensity);
-            return eatsbits::eatscript::Value(true);
-        }
-        return eatsbits::eatscript::Value(false);
-    };
-
-    auto embedNoop = [](const std::vector<eatsbits::eatscript::Value>&,
-                        const std::map<std::string, eatsbits::eatscript::Value>&) -> eatsbits::eatscript::Value {
-        return eatsbits::eatscript::Value(true);
-    };
-
-    evaluator.setVariable("sol", eatsbits::eatscript::Value(std::map<std::string, eatsbits::eatscript::Value>{}));
-    evaluator.registerMemberFunction("sol", "define_sound_pack",
-        [&](const std::vector<eatsbits::eatscript::Value>& args,
-            const std::map<std::string, eatsbits::eatscript::Value>& kw) -> eatsbits::eatscript::Value {
-            if (args.empty() || !args[0].isDict()) return eatsbits::eatscript::Value(false);
-            const auto& d = args[0];
-            if (d.hasKey("master_volume")) setVolumeFn({d.get("master_volume")}, kw);
-            if (d.hasKey("master_variance")) setVarianceFn({d.get("master_variance")}, kw);
-            if (d.hasKey("physical_params")) setPhysicalParamsFn({d.get("physical_params")}, kw);
-            if (d.hasKey("configure") && d.get("configure").isFunction()) {
-                evaluator.invokeCallable(d.get("configure"));
-            }
-            return eatsbits::eatscript::Value(true);
-        });
-
-    evaluator.setVariable("audio", eatsbits::eatscript::Value(std::map<std::string, eatsbits::eatscript::Value>{}));
-    evaluator.registerMemberFunction("audio", "embed_sound", embedNoop);
-    evaluator.registerMemberFunction("audio", "embed_sample", embedNoop);
-    evaluator.registerMemberFunction("audio", "clear_embedded_sounds", embedNoop);
-    evaluator.registerMemberFunction("audio", "clear_embeds", embedNoop);
-    evaluator.registerMemberFunction("audio", "define_sound", defineSoundFn);
-    evaluator.registerMemberFunction("audio", "define_sequence", defineSeqFn);
-    evaluator.registerMemberFunction("audio", "set_master_variance", setVarianceFn);
-    evaluator.registerMemberFunction("audio", "set_master_volume", setVolumeFn);
-    evaluator.registerMemberFunction("audio", "set_physical_params", setPhysicalParamsFn);
-    evaluator.registerMemberFunction("audio", "apply_preset", applyPresetFn);
-
-    evaluator.registerFunction("embed_sound", embedNoop);
-    evaluator.registerFunction("embed_sample", embedNoop);
-    evaluator.registerFunction("clear_embedded_sounds", embedNoop);
-    evaluator.registerFunction("clear_embeds", embedNoop);
-    evaluator.registerFunction("define_sound", defineSoundFn);
-    evaluator.registerFunction("define_sequence", defineSeqFn);
-    evaluator.registerFunction("set_master_variance", setVarianceFn);
-    evaluator.registerFunction("set_master_volume", setVolumeFn);
-    evaluator.registerFunction("set_physical_params", setPhysicalParamsFn);
-    evaluator.registerFunction("apply_preset", applyPresetFn);
-
-    try {
-        evaluator.evaluateSource(script);
-        if (!evaluator.getLastError().empty()) {
-            std::cerr << "[SolEngine Audio] Eatscript error: " << evaluator.getLastError() << std::endl;
-            return false;
-        }
-    } catch (const std::exception& e) {
-        std::cerr << "[SolEngine Audio] Exception parsing audio script: " << e.what() << std::endl;
-        return false;
-    }
-
-    std::cout << "[SolEngine Audio] Successfully loaded custom audio soundpack. Master variance: "
-              << targetBank.masterVariance << std::endl;
-
-    // Atomically flip active bank
-    masterVariance_.store(targetBank.masterVariance, std::memory_order_relaxed);
-    activeBankIndex_.store(inactiveIdx, std::memory_order_release);
-    return true;
-}
-
-bool AudioFoleyEngine::loadFromEatsFile(const std::string& filePath) {
-    const std::vector<std::string> searchPaths = {
-        filePath,
-        "sounds/" + filePath,
-        "web/sounds/" + filePath,
-        "web/" + filePath,
-        "../" + filePath,
-        "../../" + filePath,
-        "../../sounds/" + filePath,
-        "../../web/sounds/" + filePath
-    };
-
-    for (const auto& candidate : searchPaths) {
-        std::ifstream file(candidate);
-        if (file.is_open()) {
-            std::string script((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
-            return loadFromEatsScript(script);
-        }
-    }
-    return false;
-}
-
-void AudioFoleyEngine::setSoundPackId(const std::string& packId) {
-    std::string target = packId.empty() ? "default" : packId;
-    if (target == activeSoundPackId_) {
-        return;
-    }
-    for (const auto& sp : availableSoundPacks()) {
-        if (sp.id == target) {
-            if (!sp.scriptSource.empty() && loadFromEatsScript(sp.scriptSource)) {
-                activeSoundPackId_ = target;
-                return;
-            }
-            if (!sp.filePath.empty() && loadFromEatsFile(sp.filePath)) {
-                activeSoundPackId_ = target;
-                return;
-            }
-        }
-    }
-    if (target == "default") {
-        if (!loadFromEatsFile("sounds/default.eats")) {
-            resetToDefaults();
-        }
-        activeSoundPackId_ = "default";
-        return;
-    }
-    std::string filename = target;
-    if (filename.size() < 5 || filename.substr(filename.size() - 5) != ".eats") {
-        filename += ".eats";
-    }
-    if (loadFromEatsFile(filename)) {
-        activeSoundPackId_ = target;
-    } else {
-        resetToDefaults();
-        activeSoundPackId_ = "default";
-    }
-}
-
-void AudioFoleyEngine::clearAmbience() {
-    activeAmbienceId_ = "off";
-    ambienceEnabled_.store(false, std::memory_order_release);
-}
-
-bool AudioFoleyEngine::setAmbience(const std::string& envId) {
-    std::string lower;
-    for (char c : envId) lower += static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-    if (lower.empty() || lower == "off" || lower == "none") {
-        if (activeAmbienceId_ == "off" && !ambienceEnabled_.load(std::memory_order_acquire)) {
-            return true;
-        }
-        clearAmbience();
-        return true;
-    }
-    if ((lower == activeAmbienceId_ || envId == activeAmbienceId_) &&
-        ambienceEnabled_.load(std::memory_order_acquire)) {
-        return true;
-    }
-
-    for (const auto& amb : availableAmbiences()) {
-        if (amb.id == lower || amb.id == envId) {
-            if (!amb.layers.empty()) {
-                uint32_t inactiveIdx = 1 - activeAmbienceBankIdx_.load(std::memory_order_relaxed);
-                ambienceBanks_[inactiveIdx] = amb;
-                activeAmbienceBankIdx_.store(inactiveIdx, std::memory_order_release);
-                ambienceGeneration_.fetch_add(1, std::memory_order_release);
-                ambienceEnabled_.store(true, std::memory_order_release);
-                activeAmbienceId_ = amb.id;
-                return true;
-            }
-        }
-    }
-
-    std::string filename = lower;
-    if (filename.size() < 5 || filename.substr(filename.size() - 5) != ".eats") {
-        filename += ".eats";
-    }
-    if (loadAmbienceFromEatsFile(filename)) {
-        activeAmbienceId_ = lower;
-        return true;
-    }
-
-    // Fallback to built-in procedural definition if .eats file wasn't found
-    uint32_t inactiveIdx = 1 - activeAmbienceBankIdx_.load(std::memory_order_relaxed);
-    AmbienceEnvDef def{};
-    if (populateBuiltinAmbience(lower, def)) {
-        ambienceBanks_[inactiveIdx] = std::move(def);
-        activeAmbienceBankIdx_.store(inactiveIdx, std::memory_order_release);
-        ambienceGeneration_.fetch_add(1, std::memory_order_release);
-        ambienceEnabled_.store(true, std::memory_order_release);
-        activeAmbienceId_ = lower;
-        return true;
-    }
-    return false;
-}
-
-bool AudioFoleyEngine::loadAmbienceFromEatsFile(const std::string& filePath) {
-    const std::vector<std::string> searchPaths = {
-        filePath,
-        "ambience/" + filePath,
-        "web/ambience/" + filePath,
-        "../ambience/" + filePath,
-        "../../ambience/" + filePath,
-        "../" + filePath,
-        "../../" + filePath
-    };
-
-    for (const auto& candidate : searchPaths) {
-        std::ifstream file(candidate);
-        if (file.is_open()) {
-            std::string script((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
-            return loadAmbienceFromEatsScript(script);
-        }
-    }
-    return false;
-}
-
-bool AudioFoleyEngine::parseAmbienceDict(const eatsbits::eatscript::Value& d, AmbienceEnvDef& parsedEnv) {
-    if (!d.isDict()) return false;
-    if (d.hasKey("id") && d.get("id").isString()) parsedEnv.id = d.get("id").asString();
-    if (d.hasKey("name") && d.get("name").isString()) parsedEnv.name = d.get("name").asString();
-    if (d.hasKey("master_gain")) parsedEnv.masterGain = std::clamp(d.get("master_gain").asFloat(1.0f), 0.0f, 2.0f);
-
-    parsedEnv.layers.clear();
-    if (d.hasKey("layers") && d.get("layers").isList()) {
-        const auto& list = d.get("layers").listVal;
-        for (const auto& item : list) {
-            if (!item.isDict() || parsedEnv.layers.size() >= kMaxAmbienceLayers) continue;
-            AmbienceLayerDef layer{};
-
-            std::string typeStr = (item.hasKey("type") && item.get("type").isString()) ? item.get("type").asString() : "noise_bed";
-            for (char& c : typeStr) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-            if (typeStr == "stochastic_grains" || typeStr == "grains") {
-                layer.type = AmbienceLayerType::StochasticGrains;
-            } else if (typeStr == "chirp_spawner" || typeStr == "chirps") {
-                layer.type = AmbienceLayerType::ChirpSpawner;
-            } else {
-                layer.type = AmbienceLayerType::NoiseBed;
-            }
-
-            std::string colorStr = (item.hasKey("color") && item.get("color").isString()) ? item.get("color").asString() : "pink";
-            for (char& c : colorStr) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-            if (colorStr == "white") layer.noiseColor = AmbienceNoiseColor::White;
-            else if (colorStr == "brown" || colorStr == "red") layer.noiseColor = AmbienceNoiseColor::Brown;
-            else layer.noiseColor = AmbienceNoiseColor::Pink;
-
-            std::string filtStr = (item.hasKey("filter") && item.get("filter").isString()) ? item.get("filter").asString() : "lowpass";
-            for (char& c : filtStr) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-            if (filtStr == "none") layer.filterType = FoleyFilter::None;
-            else if (filtStr == "highpass") layer.filterType = FoleyFilter::Highpass;
-            else if (filtStr == "bandpass") layer.filterType = FoleyFilter::Bandpass;
-            else layer.filterType = FoleyFilter::Lowpass;
-
-            if (item.hasKey("gain")) layer.gain = std::clamp(item.get("gain").asFloat(0.35f), 0.0f, 2.0f);
-            if (item.hasKey("cutoff")) layer.cutoff = std::clamp(item.get("cutoff").asFloat(1000.0f), 20.0f, 20000.0f);
-            if (item.hasKey("q")) layer.q = std::clamp(item.get("q").asFloat(0.707f), 0.1f, 20.0f);
-            if (item.hasKey("lfo_rate")) layer.lfoRate = std::clamp(item.get("lfo_rate").asFloat(0.0f), 0.0f, 20.0f);
-            if (item.hasKey("lfo_depth")) layer.lfoDepth = std::max(0.0f, item.get("lfo_depth").asFloat(0.0f));
-            if (item.hasKey("amp_mod")) layer.ampModDepth = std::clamp(item.get("amp_mod").asFloat(0.0f), 0.0f, 0.95f);
-
-            if (item.hasKey("rate")) layer.rate = std::clamp(item.get("rate").asFloat(8.0f), 0.05f, 200.0f);
-            if (item.hasKey("freq_min")) layer.freqMin = std::clamp(item.get("freq_min").asFloat(800.0f), 40.0f, 18000.0f);
-            if (item.hasKey("freq_max")) layer.freqMax = std::clamp(item.get("freq_max").asFloat(4000.0f), layer.freqMin, 19000.0f);
-            if (item.hasKey("freq_sweep")) layer.freqSweep = std::clamp(item.get("freq_sweep").asFloat(1.0f), 0.1f, 4.0f);
-            if (item.hasKey("decay")) layer.decaySec = std::clamp(item.get("decay").asFloat(0.02f), 0.002f, 1.5f);
-            if (item.hasKey("stereo_spread")) layer.stereoSpread = std::clamp(item.get("stereo_spread").asFloat(0.5f), 0.0f, 1.0f);
-            if (item.hasKey("tonal")) layer.tonal = item.get("tonal").asBoolean(false);
-
-            parsedEnv.layers.push_back(layer);
-        }
-    }
-
-    // Optional environmental space acoustics profile (or auto-inferred from ambience id)
-    parsedEnv.acoustics = inferSpaceAcoustics(parsedEnv.id);
-    if (d.hasKey("acoustics") && d.get("acoustics").isDict()) {
-        const auto& ac = d.get("acoustics");
-        if (ac.hasKey("preset") && ac.get("preset").isString()) {
-            std::string pStr = ac.get("preset").asString();
-            for (char& c : pStr) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-            if (pStr == "open_air" || pStr == "beach" || pStr == "outdoor") {
-                parsedEnv.acoustics = inferSpaceAcoustics("ocean_surf");
-            } else if (pStr == "woodland" || pStr == "forest") {
-                parsedEnv.acoustics = inferSpaceAcoustics("woodlands");
-            } else if (pStr == "warm_room" || pStr == "parlor" || pStr == "room") {
-                parsedEnv.acoustics = inferSpaceAcoustics("fireplace");
-            } else if (pStr == "stone_hall" || pStr == "vault" || pStr == "dungeon") {
-                parsedEnv.acoustics = inferSpaceAcoustics("catacombs");
-            } else {
-                parsedEnv.acoustics = SpaceAcousticProfile{};
-            }
-        }
-        if (ac.hasKey("open_air")) parsedEnv.acoustics.openAirAmount = std::clamp(ac.get("open_air").asFloat(parsedEnv.acoustics.openAirAmount), 0.0f, 1.0f);
-        if (ac.hasKey("reflection_gain")) parsedEnv.acoustics.reflectionGain = std::clamp(ac.get("reflection_gain").asFloat(parsedEnv.acoustics.reflectionGain), 0.0f, 0.55f);
-        if (ac.hasKey("room_size_ms")) parsedEnv.acoustics.roomSizeMs = std::clamp(ac.get("room_size_ms").asFloat(parsedEnv.acoustics.roomSizeMs), 0.0f, 82.0f);
-        if (ac.hasKey("wall_damping_hz")) parsedEnv.acoustics.wallDampingHz = std::clamp(ac.get("wall_damping_hz").asFloat(parsedEnv.acoustics.wallDampingHz), 800.0f, 16000.0f);
-        if (ac.hasKey("air_cutoff_hz")) parsedEnv.acoustics.airCutoffHz = std::clamp(ac.get("air_cutoff_hz").asFloat(parsedEnv.acoustics.airCutoffHz), 3000.0f, 20000.0f);
-        if (ac.hasKey("low_mid_cut_db")) parsedEnv.acoustics.lowMidCutDb = std::clamp(ac.get("low_mid_cut_db").asFloat(parsedEnv.acoustics.lowMidCutDb), -12.0f, 3.0f);
-        parsedEnv.acoustics.hasExplicitOverride = true;
-    }
-
-    return !parsedEnv.layers.empty();
 }
 
 void AudioFoleyEngine::setSurfaceMaterialFromTheme(const std::string& themeSlug) noexcept {
@@ -2912,418 +2487,5 @@ void AudioFoleyEngine::rebuildSpaceAcoustics(const SpaceAcousticProfile& prof, f
     }
 }
 
-namespace {
-std::vector<SoundPackDef>& soundPackRegistryStorage() {
-    static std::vector<SoundPackDef> s_packs;
-    return s_packs;
-}
-bool& soundPacksScannedFlag() {
-    static bool s_scanned = false;
-    return s_scanned;
-}
-std::vector<AmbienceEnvDef>& ambienceRegistryStorage() {
-    static std::vector<AmbienceEnvDef> s_ambiences;
-    return s_ambiences;
-}
-bool& ambiencesScannedFlag() {
-    static bool s_scanned = false;
-    return s_scanned;
-}
-} // namespace
-
-void AudioFoleyEngine::registerSoundPack(const SoundPackDef& def) {
-    if (def.id.empty()) return;
-    if (!soundPacksScannedFlag()) {
-        scanSoundPacks("sounds");
-    }
-    auto& packs = soundPackRegistryStorage();
-    for (auto& sp : packs) {
-        if (sp.id == def.id) {
-            sp = def;
-            return;
-        }
-    }
-    packs.push_back(def);
-}
-
-void AudioFoleyEngine::scanSoundPacks(const std::string& dir) {
-    soundPacksScannedFlag() = true;
-    auto& packs = soundPackRegistryStorage();
-    const std::vector<std::pair<std::string, std::string>> builtins = {
-        {"default", "Default"},
-        {"copag_plastic", "Copag"},
-        {"vintage_bicycle", "Bicycle"},
-        {"bass_heavy", "Bass"},
-        {"glass_crystal", "Crystal"},
-        {"futuristic", "Futuristic"},
-        {"retro_8bit", "8-Bit"}
-    };
-    for (const auto& [id, name] : builtins) {
-        bool exists = false;
-        for (const auto& sp : packs) {
-            if (sp.id == id) { exists = true; break; }
-        }
-        if (!exists) {
-            SoundPackDef def{};
-            def.id = id;
-            def.name = name;
-            def.filePath = dir + "/" + id + ".eats";
-            packs.push_back(std::move(def));
-        }
-    }
-}
-
-const std::vector<SoundPackDef>& AudioFoleyEngine::availableSoundPacks() {
-    if (!soundPacksScannedFlag()) {
-        scanSoundPacks("sounds");
-    }
-    return soundPackRegistryStorage();
-}
-
-void AudioFoleyEngine::registerAmbience(const AmbienceEnvDef& def) {
-    if (def.id.empty()) return;
-    if (!ambiencesScannedFlag()) {
-        scanAmbiences("ambience");
-    }
-    auto& ambiences = ambienceRegistryStorage();
-    for (auto& amb : ambiences) {
-        if (amb.id == def.id) {
-            amb = def;
-            return;
-        }
-    }
-    ambiences.push_back(def);
-}
-
-void AudioFoleyEngine::scanAmbiences(const std::string& dir) {
-    (void)dir;
-    ambiencesScannedFlag() = true;
-    auto& ambiences = ambienceRegistryStorage();
-    const std::vector<std::pair<std::string, std::string>> builtins = {
-        {"off", "Off"},
-        {"rain", "Rain"},
-        {"fireplace", "Fireplace"},
-        {"campfire", "Campfire"},
-        {"wind", "Wind"},
-        {"woodlands", "Woodlands"},
-        {"riverbed", "Riverbed"},
-        {"ocean_surf", "Ocean Surf"},
-        {"rocky_cove", "Rocky Cove"},
-        {"night_shore", "Night Shore"},
-        {"torchlit_dungeon", "Torchlit Dungeon"},
-        {"catacombs", "Dripping Catacombs"},
-        {"deep_vault", "Deep Vault"},
-        {"whitenoise", "White Noise"}
-    };
-    for (const auto& [id, name] : builtins) {
-        bool exists = false;
-        for (const auto& amb : ambiences) {
-            if (amb.id == id) { exists = true; break; }
-        }
-        if (!exists) {
-            AmbienceEnvDef def{};
-            def.id = id;
-            def.name = name;
-            ambiences.push_back(std::move(def));
-        }
-    }
-}
-
-const std::vector<AmbienceEnvDef>& AudioFoleyEngine::availableAmbiences() {
-    if (!ambiencesScannedFlag()) {
-        scanAmbiences("ambience");
-    }
-    return ambienceRegistryStorage();
-}
-
-bool AudioFoleyEngine::loadAmbienceFromEatsScript(const std::string& script) {
-    if (script.empty()) return false;
-
-    uint32_t inactiveIdx = 1 - activeAmbienceBankIdx_.load(std::memory_order_relaxed);
-    AmbienceEnvDef parsedEnv{};
-    bool hasEnv = false;
-
-    eatsbits::eatscript::Evaluator evaluator;
-
-    auto defineEnvFn = [&](const std::vector<eatsbits::eatscript::Value>& args,
-                           const std::map<std::string, eatsbits::eatscript::Value>&) -> eatsbits::eatscript::Value {
-        if (args.empty()) return eatsbits::eatscript::Value(false);
-        hasEnv = parseAmbienceDict(args[0], parsedEnv);
-        return eatsbits::eatscript::Value(hasEnv);
-    };
-
-    evaluator.setVariable("sol", eatsbits::eatscript::Value(std::map<std::string, eatsbits::eatscript::Value>{}));
-    evaluator.registerMemberFunction("sol", "define_ambience", defineEnvFn);
-    evaluator.setVariable("ambience", eatsbits::eatscript::Value(std::map<std::string, eatsbits::eatscript::Value>{}));
-    evaluator.registerMemberFunction("ambience", "define_environment", defineEnvFn);
-    evaluator.registerFunction("define_environment", defineEnvFn);
-
-    try {
-        evaluator.evaluateSource(script);
-        if (!evaluator.getLastError().empty() || !hasEnv) {
-            return false;
-        }
-    } catch (...) {
-        return false;
-    }
-
-    ambienceBanks_[inactiveIdx] = std::move(parsedEnv);
-    activeAmbienceBankIdx_.store(inactiveIdx, std::memory_order_release);
-    ambienceGeneration_.fetch_add(1, std::memory_order_release);
-    ambienceEnabled_.store(true, std::memory_order_release);
-    return true;
-}
-
-bool AudioFoleyEngine::populateBuiltinAmbience(const std::string& envId, AmbienceEnvDef& outDef) {
-    outDef = AmbienceEnvDef{};
-    outDef.id = envId;
-    if (envId == "whitenoise") {
-        outDef.name = "White Noise";
-        AmbienceLayerDef l{};
-        l.type = AmbienceLayerType::NoiseBed;
-        l.noiseColor = AmbienceNoiseColor::White;
-        l.filterType = FoleyFilter::Lowpass;
-        l.cutoff = 11000.0f;
-        l.q = 0.707f;
-        l.gain = 0.22f;
-        outDef.layers.push_back(l);
-        return true;
-    }
-    if (envId == "rain") {
-        outDef.name = "Rain";
-        AmbienceLayerDef sheet{};
-        sheet.type = AmbienceLayerType::NoiseBed;
-        sheet.noiseColor = AmbienceNoiseColor::Pink;
-        sheet.filterType = FoleyFilter::Lowpass;
-        sheet.cutoff = 2400.0f;
-        sheet.q = 0.7f;
-        sheet.lfoRate = 0.08f;
-        sheet.lfoDepth = 450.0f;
-        sheet.ampModDepth = 0.15f;
-        sheet.gain = 0.34f;
-        AmbienceLayerDef drops{};
-        drops.type = AmbienceLayerType::StochasticGrains;
-        drops.rate = 38.0f;
-        drops.freqMin = 1400.0f;
-        drops.freqMax = 5200.0f;
-        drops.decaySec = 0.012f;
-        drops.q = 3.2f;
-        drops.gain = 0.28f;
-        drops.stereoSpread = 0.85f;
-        outDef.layers = { sheet, drops };
-        return true;
-    }
-    if (envId == "fireplace") {
-        outDef.name = "Fireplace Crackle";
-        AmbienceLayerDef rumble{};
-        rumble.type = AmbienceLayerType::NoiseBed;
-        rumble.noiseColor = AmbienceNoiseColor::Brown;
-        rumble.filterType = FoleyFilter::Lowpass;
-        rumble.cutoff = 240.0f;
-        rumble.gain = 0.42f;
-        rumble.lfoRate = 0.14f;
-        rumble.lfoDepth = 60.0f;
-        AmbienceLayerDef crackle{};
-        crackle.type = AmbienceLayerType::StochasticGrains;
-        crackle.rate = 14.0f;
-        crackle.freqMin = 2000.0f;
-        crackle.freqMax = 6500.0f;
-        crackle.decaySec = 0.007f;
-        crackle.q = 2.4f;
-        crackle.gain = 0.48f;
-        crackle.stereoSpread = 0.55f;
-        outDef.layers = { rumble, crackle };
-        return true;
-    }
-    return false;
-}
-
-void AudioFoleyEngine::mixAmbience(float* outInterleavedStereo, uint32_t frameCount, float sampleRate, float ambVol) noexcept {
-    const bool enabled = ambienceEnabled_.load(std::memory_order_acquire);
-    const uint32_t gen = ambienceGeneration_.load(std::memory_order_acquire);
-
-    if (gen != lastObservedAmbienceGen_) {
-        lastObservedAmbienceGen_ = gen;
-        for (auto& bed : ambienceBedStates_) bed.reset();
-        for (auto& g : ambienceGrains_) g.active = false;
-        ambienceFadeGain_ = 0.0f;
-    }
-
-    if (!enabled && ambienceFadeGain_ <= 0.0001f) {
-        return;
-    }
-
-    const auto& env = ambienceBanks_[activeAmbienceBankIdx_.load(std::memory_order_acquire)];
-    const float dt = 1.0f / sampleRate;
-    const float fadeStep = dt / 0.35f; // 350ms smooth fade in/out
-    const float targetFade = enabled ? 1.0f : 0.0f;
-    const size_t numLayers = std::min(env.layers.size(), kMaxAmbienceLayers);
-
-    auto rand01 = [&]() noexcept -> float {
-        return static_cast<float>(nextRng() & 0x00FFFFFFu) / 16777216.0f;
-    };
-
-    for (uint32_t f = 0; f < frameCount; ++f) {
-        if (ambienceFadeGain_ < targetFade) {
-            ambienceFadeGain_ = std::min(targetFade, ambienceFadeGain_ + fadeStep);
-        } else if (ambienceFadeGain_ > targetFade) {
-            ambienceFadeGain_ = std::max(targetFade, ambienceFadeGain_ - fadeStep);
-        }
-        if (ambienceFadeGain_ <= 0.0001f && !enabled) {
-            break;
-        }
-
-        float ambL = 0.0f;
-        float ambR = 0.0f;
-
-        for (size_t li = 0; li < numLayers; ++li) {
-            const auto& layer = env.layers[li];
-            auto& bed = ambienceBedStates_[li];
-
-            if (layer.type == AmbienceLayerType::NoiseBed) {
-                float wL = nextNoise();
-                float wR = nextNoise();
-                float sL = wL;
-                float sR = wR;
-
-                if (layer.noiseColor == AmbienceNoiseColor::Pink) {
-                    bed.pinkL0 = 0.99765f * bed.pinkL0 + wL * 0.0990460f;
-                    bed.pinkL1 = 0.96300f * bed.pinkL1 + wL * 0.2965164f;
-                    bed.pinkL2 = 0.57000f * bed.pinkL2 + wL * 1.0526913f;
-                    sL = (bed.pinkL0 + bed.pinkL1 + bed.pinkL2 + wL * 0.1848f) * 0.18f;
-
-                    bed.pinkR0 = 0.99765f * bed.pinkR0 + wR * 0.0990460f;
-                    bed.pinkR1 = 0.96300f * bed.pinkR1 + wR * 0.2965164f;
-                    bed.pinkR2 = 0.57000f * bed.pinkR2 + wR * 1.0526913f;
-                    sR = (bed.pinkR0 + bed.pinkR1 + bed.pinkR2 + wR * 0.1848f) * 0.18f;
-                } else if (layer.noiseColor == AmbienceNoiseColor::Brown) {
-                    bed.brownL = std::clamp((bed.brownL + wL * 0.045f) * 0.9965f, -1.0f, 1.0f);
-                    bed.brownR = std::clamp((bed.brownR + wR * 0.045f) * 0.9965f, -1.0f, 1.0f);
-                    sL = bed.brownL * 1.6f;
-                    sR = bed.brownR * 1.6f;
-                } else {
-                    sL = wL * 0.45f;
-                    sR = wR * 0.45f;
-                }
-
-                // Dual-sine organic LFO for non-repetitive gusts & swells
-                float lfoVal = 0.0f;
-                if (layer.lfoRate > 0.001f) {
-                    bed.lfoPhase1 += kTwoPi * layer.lfoRate * dt;
-                    bed.lfoPhase2 += kTwoPi * (layer.lfoRate * 1.37f) * dt;
-                    if (bed.lfoPhase1 >= kTwoPi) bed.lfoPhase1 -= kTwoPi;
-                    if (bed.lfoPhase2 >= kTwoPi) bed.lfoPhase2 -= kTwoPi;
-                    lfoVal = 0.65f * std::sin(bed.lfoPhase1) + 0.35f * std::sin(bed.lfoPhase2);
-                }
-
-                if ((bed.subCounter++ & 31) == 0 && layer.filterType != FoleyFilter::None) {
-                    float modCutoff = std::clamp(layer.cutoff + lfoVal * layer.lfoDepth, 30.0f, sampleRate * 0.42f);
-                    BiquadCoeffs c{};
-                    if (layer.filterType == FoleyFilter::Highpass) c = makeHighpass(modCutoff, layer.q, sampleRate);
-                    else if (layer.filterType == FoleyFilter::Bandpass) c = makeBandpass(modCutoff, layer.q, sampleRate);
-                    else c = makeLowpass(modCutoff, layer.q, sampleRate);
-                    bed.filterL.c = c;
-                    bed.filterR.c = c;
-                }
-
-                if (layer.filterType != FoleyFilter::None) {
-                    sL = bed.filterL.process(sL);
-                    sR = bed.filterR.process(sR);
-                }
-
-                float ampMod = 1.0f + lfoVal * layer.ampModDepth;
-                ambL += sL * layer.gain * ampMod;
-                ambR += sR * layer.gain * ampMod;
-            } else {
-                // StochasticGrains / ChirpSpawner: check spawn every 32 samples
-                if ((bed.subCounter++ & 31) == 0) {
-                    float prob = layer.rate * (32.0f * dt);
-                    if (rand01() < prob) {
-                        for (auto& g : ambienceGrains_) {
-                            if (!g.active) {
-                                g.active = true;
-                                g.isChirp = (layer.type == AmbienceLayerType::ChirpSpawner);
-                                g.tonal = layer.tonal || g.isChirp;
-                                g.ageSec = 0.0f;
-                                g.durationSec = g.isChirp
-                                    ? layer.decaySec * (0.75f + 0.55f * rand01())
-                                    : std::max(0.004f, layer.decaySec * (0.65f + 0.75f * rand01()) * 4.5f);
-                                g.decayRate = 1.0f / std::max(0.002f, layer.decaySec * (0.75f + 0.5f * rand01()));
-                                g.phase = 0.0f;
-                                g.freq = layer.freqMin + (layer.freqMax - layer.freqMin) * rand01();
-                                float endFreq = std::clamp(g.freq * layer.freqSweep, 40.0f, sampleRate * 0.42f);
-                                float totalSamples = std::max(1.0f, g.durationSec * sampleRate);
-                                g.freqMult = std::pow(endFreq / std::max(40.0f, g.freq), 1.0f / totalSamples);
-                                g.chirpModPhase = 0.0f;
-                                const bool isLowNocturnalCall = g.isChirp && (g.freq < 700.0f);
-                                g.chirpModRate = isLowNocturnalCall ? (3.5f + 2.5f * rand01()) : (14.0f + 16.0f * rand01());
-                                g.chirpModDepth = g.isChirp ? (isLowNocturnalCall ? 0.012f : 0.14f) : 0.0f;
-
-                                float pan = (rand01() * 2.0f - 1.0f) * layer.stereoSpread;
-                                float amp = layer.gain * (0.55f + 0.45f * rand01());
-                                g.gainL = amp * std::sqrt(0.5f * (1.0f - pan));
-                                g.gainR = amp * std::sqrt(0.5f * (1.0f + pan));
-                                g.filter.reset();
-                                if (!g.tonal) {
-                                    g.filter.c = makeBandpass(g.freq, layer.q, sampleRate);
-                                }
-                                break;
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        // Render active ambient grains / chirps
-        for (auto& g : ambienceGrains_) {
-            if (!g.active) continue;
-            g.ageSec += dt;
-            if (g.ageSec >= g.durationSec) {
-                g.active = false;
-                continue;
-            }
-
-            float sample = 0.0f;
-            if (g.tonal) {
-                float instFreq = g.freq;
-                if (g.isChirp) {
-                    g.chirpModPhase += kTwoPi * g.chirpModRate * dt;
-                    instFreq *= (1.0f + g.chirpModDepth * std::sin(g.chirpModPhase));
-                }
-                g.phase += kTwoPi * instFreq * dt;
-                if (g.phase >= kTwoPi) g.phase -= kTwoPi;
-                g.freq *= g.freqMult;
-
-                float grainEnv = 1.0f;
-                if (g.isChirp) {
-                    float tNorm = g.ageSec / g.durationSec;
-                    if (g.chirpModDepth < 0.05f) {
-                        // Soft distant owl hoot: gentle "hoo... hoooo" swell with zero harsh attack
-                        float breathDip = 1.0f - 0.55f * std::exp(-std::pow((tNorm - 0.28f) / 0.075f, 2.0f));
-                        grainEnv = std::sin(kPi * tNorm) * breathDip;
-                    } else {
-                        // Smooth bell/2-syllable woodland chirp envelope
-                        grainEnv = std::sin(kPi * tNorm) * (0.65f + 0.35f * std::sin(kTwoPi * 2.0f * tNorm));
-                    }
-                } else {
-                    float att = std::min(1.0f, g.ageSec / 0.0025f);
-                    grainEnv = att * std::exp(-g.ageSec * g.decayRate);
-                }
-                sample = std::sin(g.phase) * grainEnv * 0.35f;
-            } else {
-                float grainEnv = std::exp(-g.ageSec * g.decayRate);
-                sample = g.filter.process(nextNoise()) * grainEnv;
-            }
-
-            ambL += sample * g.gainL;
-            ambR += sample * g.gainR;
-        }
-
-        const float scale = ambVol * env.masterGain * ambienceFadeGain_;
-        outInterleavedStereo[f * 2 + 0] = std::clamp(outInterleavedStereo[f * 2 + 0] + ambL * scale, -0.95f, 0.95f);
-        outInterleavedStereo[f * 2 + 1] = std::clamp(outInterleavedStereo[f * 2 + 1] + ambR * scale, -0.95f, 0.95f);
-    }
-}
 
 } // namespace solengine

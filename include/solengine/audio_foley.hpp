@@ -7,9 +7,6 @@
 #include <vector>
 #include <string>
 #include <algorithm>
-#include <mutex>
-
-namespace eatsbits::eatscript { struct Value; }
 
 namespace solengine {
 
@@ -25,7 +22,9 @@ namespace FoleySound {
     constexpr uint16_t SpectreWhisper = 7;  // Ethereal ZAngband Spectre Nether-Sight shimmer
     constexpr uint16_t MagicTine      = 8;  // High-frequency crystalline magic particle tine
     constexpr uint16_t Drag           = 9;  // Soft low-pass filtered wind-like card drag across felt
-    constexpr uint16_t MaxCoreSounds  = 10;
+    constexpr uint16_t DiceImpact     = 10; // Rigid-body die impact on tabletop surface (low-end thud + surface-damped contact)
+    constexpr uint16_t DiceCollide    = 11; // Surface-independent die-to-die resin/acrylic clack
+    constexpr uint16_t MaxCoreSounds  = 12;
 
     // Semantic aliases for compatibility across call sites:
     constexpr uint16_t Tap             = Snap;
@@ -297,13 +296,6 @@ public:
                       float posY = 0.55f, float posZ = 0.0f);
     void mixSamples(float* outInterleavedStereo, uint32_t frameCount, uint32_t sampleRate = 48000) noexcept;
 
-    // External narration / voice-over WAV playback (mixed cleanly on the audio thread)
-    bool playVoiceWav(const std::string& wavPath, float gain = 1.0f);
-    void stopVoiceWav();
-
-    // Eatscript (.eats) sound pack configuration API
-    bool loadFromEatsFile(const std::string& filePath);
-    bool loadFromEatsScript(const std::string& script);
     void resetToDefaults();
 
     void setPhysicalParams(const PhysicalAcousticParams& params);
@@ -322,34 +314,11 @@ public:
     void setMuted(bool m) noexcept { muted_.store(m, std::memory_order_relaxed); }
     [[nodiscard]] bool isMuted() const noexcept { return muted_.load(std::memory_order_relaxed); }
 
-    // Procedural Environmental Ambience API (/ambience/*.eats)
-    bool loadAmbienceFromEatsFile(const std::string& filePath);
-    bool loadAmbienceFromEatsScript(const std::string& script);
-    bool setAmbience(const std::string& envId);
-    void clearAmbience();
-    [[nodiscard]] std::string getActiveAmbienceId() const { return activeAmbienceId_; }
-
-    void setAmbienceVolume(float vol) noexcept { ambienceVolume_.store(std::clamp(vol, 0.0f, 1.0f), std::memory_order_relaxed); }
-    [[nodiscard]] float getAmbienceVolume() const noexcept { return ambienceVolume_.load(std::memory_order_relaxed); }
-
     // Tabletop Surface Acoustic Material (driven by active background theme)
     void setSurfaceMaterial(SurfaceAcousticMaterial mat) noexcept { surfaceMaterial_.store(mat, std::memory_order_relaxed); }
     void setSurfaceMaterialFromTheme(const std::string& themeSlug) noexcept;
     [[nodiscard]] SurfaceAcousticMaterial getSurfaceMaterial() const noexcept { return surfaceMaterial_.load(std::memory_order_relaxed); }
     static SpaceAcousticProfile inferSpaceAcoustics(const std::string& envId) noexcept;
-
-    void setSoundPackId(const std::string& packId);
-    [[nodiscard]] std::string getSoundPackId() const { return activeSoundPackId_; }
-
-    // Dynamic Registries for Sound Packs & Ambience Environments
-    static void scanSoundPacks(const std::string& dir = "sounds");
-    static void registerSoundPack(const SoundPackDef& def);
-    [[nodiscard]] static const std::vector<SoundPackDef>& availableSoundPacks();
-
-    static void scanAmbiences(const std::string& dir = "ambience");
-    static void registerAmbience(const AmbienceEnvDef& def);
-    [[nodiscard]] static const std::vector<AmbienceEnvDef>& availableAmbiences();
-    static bool parseAmbienceDict(const eatsbits::eatscript::Value& d, AmbienceEnvDef& outEnv);
 
     struct BiquadCoeffs {
         float b0{1.0f}, b1{0.0f}, b2{0.0f};
@@ -386,7 +355,9 @@ public:
         ShuffleRiffle,
         MagicTine,
         Tap,
-        Drag
+        Drag,
+        DiceImpact,
+        DiceCollide
     };
 
 private:
@@ -639,10 +610,7 @@ private:
     std::atomic<float> masterVolume_{0.85f};
     std::atomic<float> masterVariance_{1.0f};
     std::atomic<bool> muted_{false};
-    std::atomic<float> ambienceVolume_{0.55f};
     std::atomic<SurfaceAcousticMaterial> surfaceMaterial_{SurfaceAcousticMaterial::Felt};
-    std::string activeSoundPackId_{"default"};
-    std::string activeAmbienceId_{"off"};
 
     // Space Acoustics & Sparse Velvet-Noise Early-Reflection FIR (audio-thread only, zero heap alloc)
     static constexpr size_t kEarlyReflBufferSize = 4096; // ~85ms at 48kHz, fits in L1 cache
@@ -667,8 +635,6 @@ private:
     bool directLowShelfActive_{false};
     BiquadFilter directLowShelfL_{};
     BiquadFilter directLowShelfR_{};
-    uint32_t lastAcousticGen_{0xFFFFFFFFu};
-    bool lastAcousticEnabled_{false};
     float lastAcousticSampleRate_{0.0f};
     uint32_t earlyReflMaxDelay_{0};
     uint32_t earlyReflTailSamples_{0};
@@ -676,67 +642,6 @@ private:
     float currentTriggerPosY_{0.55f};
     float currentTriggerPosZ_{0.0f};
     void rebuildSpaceAcoustics(const SpaceAcousticProfile& prof, float sampleRate) noexcept;
-
-    // Double-buffered Procedural Ambience state (single miniaudio thread, zero-lock swap)
-    static constexpr size_t kMaxAmbienceLayers = 6;
-    static constexpr size_t kMaxAmbienceGrains = 24;
-
-    struct AmbienceBedState {
-        float pinkL0{0.0f}, pinkL1{0.0f}, pinkL2{0.0f};
-        float pinkR0{0.0f}, pinkR1{0.0f}, pinkR2{0.0f};
-        float brownL{0.0f}, brownR{0.0f};
-        float lfoPhase1{0.0f};
-        float lfoPhase2{0.0f};
-        uint8_t subCounter{0};
-        BiquadFilter filterL;
-        BiquadFilter filterR;
-        void reset() noexcept {
-            pinkL0 = pinkL1 = pinkL2 = 0.0f;
-            pinkR0 = pinkR1 = pinkR2 = 0.0f;
-            brownL = brownR = 0.0f;
-            lfoPhase1 = lfoPhase2 = 0.0f;
-            subCounter = 0;
-            filterL.reset();
-            filterR.reset();
-        }
-    };
-
-    struct AmbienceGrain {
-        bool active{false};
-        bool tonal{false};
-        bool isChirp{false};
-        float ageSec{0.0f};
-        float durationSec{0.02f};
-        float decayRate{1.0f};
-        float phase{0.0f};
-        float freq{1000.0f};
-        float freqMult{1.0f};
-        float chirpModPhase{0.0f};
-        float chirpModRate{18.0f};
-        float chirpModDepth{0.15f};
-        float gainL{0.5f};
-        float gainR{0.5f};
-        BiquadFilter filter;
-    };
-
-    std::array<AmbienceEnvDef, 2> ambienceBanks_{};
-    std::atomic<uint32_t> activeAmbienceBankIdx_{0};
-    std::atomic<uint32_t> ambienceGeneration_{0};
-    std::atomic<bool> ambienceEnabled_{false};
-    uint32_t lastObservedAmbienceGen_{0};
-    float ambienceFadeGain_{0.0f};
-    std::array<AmbienceBedState, kMaxAmbienceLayers> ambienceBedStates_{};
-    std::array<AmbienceGrain, kMaxAmbienceGrains> ambienceGrains_{};
-
-    void mixAmbience(float* outInterleavedStereo, uint32_t frameCount, float sampleRate, float ambVol) noexcept;
-    void mixVoiceWav(float* outInterleavedStereo, uint32_t frameCount) noexcept;
-    bool populateBuiltinAmbience(const std::string& envId, AmbienceEnvDef& outDef);
-
-    std::mutex voiceWavMutex_;
-    std::vector<float> voiceWavStereo_;
-    size_t voiceWavCursor_{0};
-    float voiceWavGain_{1.0f};
-    bool voiceWavPlaying_{false};
 
     uint32_t rngState_{0x9E3779B9u};
     uint32_t dealAlternator_{0};

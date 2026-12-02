@@ -5,16 +5,22 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <initializer_list>
 #include <numeric>
+#include <utility>
 
 namespace tabletop::render {
 
 namespace {
 
 using tabletop::physics::DieBody;
+using tabletop::physics::DieType;
+using tabletop::physics::PolyhedronDef;
+using tabletop::physics::PolyhedronFace;
 using tabletop::physics::Vec3;
 using tabletop::physics::cross;
 using tabletop::physics::dot;
+using tabletop::physics::getPolyhedronDef;
 using tabletop::physics::normalize;
 using tabletop::physics::rotateVec;
 using eatsbits::ui::Point2D;
@@ -277,6 +283,252 @@ const std::vector<RoundedPatch>& getRoundedCubeMesh() {
     return mesh;
 }
 
+// Crisp geometric stroke polylines for digits 0-9 in normalized cell [-0.5..0.5] x [-0.5..0.5] (+v is down)
+struct StrokeSeg { float u0, v0, u1, v1; };
+
+void appendDigitStrokes(int digit, float offsetU, float scaleU, float scaleV, std::vector<StrokeSeg>& out) {
+    auto addPoly = [&](std::initializer_list<std::pair<float, float>> pts) {
+        if (pts.size() < 2) return;
+        auto it = pts.begin();
+        auto prev = *it++;
+        for (; it != pts.end(); ++it) {
+            out.push_back({
+                offsetU + prev.first * scaleU, prev.second * scaleV,
+                offsetU + it->first * scaleU,  it->second * scaleV
+            });
+            prev = *it;
+        }
+    };
+    switch (digit) {
+        case 0:
+            addPoly({{-0.32f, -0.46f}, {0.32f, -0.46f}, {0.42f, -0.28f}, {0.42f, 0.28f},
+                     {0.32f, 0.46f}, {-0.32f, 0.46f}, {-0.42f, 0.28f}, {-0.42f, -0.28f}, {-0.32f, -0.46f}});
+            break;
+        case 1:
+            addPoly({{-0.22f, -0.32f}, {0.04f, -0.48f}, {0.04f, 0.48f}});
+            addPoly({{-0.26f, 0.48f}, {0.32f, 0.48f}});
+            break;
+        case 2:
+            addPoly({{-0.38f, -0.28f}, {-0.22f, -0.46f}, {0.22f, -0.46f}, {0.38f, -0.28f},
+                     {0.36f, -0.06f}, {-0.38f, 0.46f}, {0.40f, 0.46f}});
+            break;
+        case 3:
+            addPoly({{-0.36f, -0.36f}, {-0.18f, -0.46f}, {0.22f, -0.46f}, {0.38f, -0.28f},
+                     {0.34f, -0.08f}, {0.06f, -0.01f}, {0.36f, 0.10f}, {0.40f, 0.30f},
+                     {0.22f, 0.46f}, {-0.20f, 0.46f}, {-0.38f, 0.34f}});
+            break;
+        case 4:
+            addPoly({{0.22f, 0.48f}, {0.22f, -0.46f}, {-0.42f, 0.16f}, {0.42f, 0.16f}});
+            break;
+        case 5:
+            addPoly({{0.36f, -0.46f}, {-0.34f, -0.46f}, {-0.36f, -0.04f}, {0.18f, -0.04f},
+                     {0.38f, 0.12f}, {0.38f, 0.32f}, {0.20f, 0.46f}, {-0.22f, 0.46f}, {-0.38f, 0.34f}});
+            break;
+        case 6:
+            addPoly({{0.32f, -0.38f}, {0.14f, -0.46f}, {-0.18f, -0.46f}, {-0.38f, -0.22f},
+                     {-0.40f, 0.28f}, {-0.20f, 0.46f}, {0.20f, 0.46f}, {0.38f, 0.28f},
+                     {0.38f, 0.08f}, {0.20f, -0.06f}, {-0.22f, -0.06f}, {-0.38f, 0.08f}});
+            break;
+        case 7:
+            addPoly({{-0.38f, -0.46f}, {0.40f, -0.46f}, {-0.10f, 0.48f}});
+            break;
+        case 8:
+            addPoly({{-0.22f, -0.46f}, {0.22f, -0.46f}, {0.36f, -0.28f}, {0.32f, -0.08f},
+                     {-0.32f, -0.04f}, {-0.38f, 0.16f}, {-0.38f, 0.32f}, {-0.20f, 0.46f},
+                     {0.20f, 0.46f}, {0.38f, 0.32f}, {0.38f, 0.16f}, {0.32f, -0.04f}});
+            addPoly({{-0.22f, -0.46f}, {-0.36f, -0.28f}, {-0.32f, -0.06f}});
+            break;
+        case 9:
+            addPoly({{-0.32f, 0.38f}, {-0.14f, 0.46f}, {0.18f, 0.46f}, {0.38f, 0.22f},
+                     {0.40f, -0.28f}, {0.20f, -0.46f}, {-0.20f, -0.46f}, {-0.38f, -0.28f},
+                     {-0.38f, -0.08f}, {-0.20f, 0.06f}, {0.22f, 0.06f}, {0.38f, -0.08f}});
+            break;
+        default:
+            break;
+    }
+}
+
+void drawFaceNumber3D(eatsbits::ui::BatchRenderer2D& renderer,
+                      const Vec3& origin,
+                      const Vec3& wu,
+                      const Vec3& wv,
+                      const Vec3& wn,
+                      const Vec3& lightPos,
+                      int value,
+                      bool underline69,
+                      float glyphScale,
+                      float strokePx,
+                      float r, float g, float b,
+                      float rimR, float rimG, float rimB,
+                      float viewW, float viewH) {
+    std::vector<StrokeSeg> segs;
+    segs.reserve(24);
+    if (value >= 10) {
+        const int tens = value / 10;
+        const int ones = value % 10;
+        appendDigitStrokes(tens, -0.46f, 0.72f, 0.88f, segs);
+        appendDigitStrokes(ones,  0.46f, 0.72f, 0.88f, segs);
+    } else {
+        appendDigitStrokes(value, 0.0f, 0.86f, 0.94f, segs);
+        if (underline69 && (value == 6 || value == 9)) {
+            segs.push_back({-0.30f, 0.62f, 0.30f, 0.62f});
+        }
+    }
+
+    const Vec3 L = normalize(lightPos - origin);
+    const Vec3 rimShift = (wu * (-dot(wu, L)) + wv * (-dot(wv, L))) * (glyphScale * 0.055f);
+
+    // Subtle engraved rim highlight pass
+    for (const auto& s : segs) {
+        const Vec3 p0 = origin + rimShift + wu * (s.u0 * glyphScale) + wv * (s.v0 * glyphScale);
+        const Vec3 p1 = origin + rimShift + wu * (s.u1 * glyphScale) + wv * (s.v1 * glyphScale);
+        const Point2D sp0 = project3D(p0, viewW, viewH);
+        const Point2D sp1 = project3D(p1, viewW, viewH);
+        renderer.drawLine(sp0.x, sp0.y, sp1.x, sp1.y, rimR, rimG, rimB, 0.42f, strokePx * 1.15f);
+    }
+
+    // Crisp inked numeral pass
+    const float faceLift = 0.004f;
+    const Vec3 lift = wn * faceLift;
+    for (const auto& s : segs) {
+        const Vec3 p0 = origin + lift + wu * (s.u0 * glyphScale) + wv * (s.v0 * glyphScale);
+        const Vec3 p1 = origin + lift + wu * (s.u1 * glyphScale) + wv * (s.v1 * glyphScale);
+        const Point2D sp0 = project3D(p0, viewW, viewH);
+        const Point2D sp1 = project3D(p1, viewW, viewH);
+        renderer.drawLine(sp0.x, sp0.y, sp1.x, sp1.y, r, g, b, 0.96f, strokePx);
+    }
+}
+
+void drawPolyhedronMesh(eatsbits::ui::BatchRenderer2D& renderer,
+                        const DieBody& die,
+                        float viewW,
+                        float viewH,
+                        const eatsbits::ui::LightSource2D& light) {
+    const auto& poly = getPolyhedronDef(die.type);
+    const Vec3 camPos{viewW * 0.5f, viewH * 0.5f, kCamZ};
+    const Vec3 lightPos{light.x, light.y, std::max(420.0f, light.z)};
+    const float h = die.halfExtent;
+
+    const float bevelRatio = (die.type == DieType::D20) ? 0.13f
+                           : (die.type == DieType::D12) ? 0.11f
+                           : (die.type == DieType::D4)  ? 0.09f
+                                                        : 0.10f;
+    const int maxFaceVal = tabletop::physics::dieTypeSides(die.type);
+    const bool underline69 = (die.type == DieType::D10 || die.type == DieType::D12 || die.type == DieType::D20);
+
+    // Pre-transform all vertices into world space once
+    std::vector<Vec3> wVerts;
+    wVerts.reserve(poly.vertices.size());
+    for (const auto& lv : poly.vertices) {
+        wVerts.push_back(die.pos + rotateVec(die.rot, lv * h));
+    }
+
+    Point2D screenPoly[8];
+    Point2D bevelQuad[4];
+
+    for (const auto& f : poly.faces) {
+        const size_t nVerts = f.vertexIndices.size();
+        if (nVerts < 3 || nVerts > 8) continue;
+
+        const Vec3 wn = normalize(rotateVec(die.rot, f.normal));
+        const Vec3 wCenter = die.pos + rotateVec(die.rot, f.center * h);
+        if (dot(wn, camPos - wCenter) <= 0.0f) continue;
+
+        Vec3 insetWorld[8];
+        for (size_t i = 0; i < nVerts; ++i) {
+            const Vec3& wv = wVerts[f.vertexIndices[i]];
+            insetWorld[i] = wv + (wCenter - wv) * bevelRatio;
+        }
+
+        // 1. Draw beveled edge strips around the face perimeter for crisp specular highlights
+        for (size_t i = 0; i < nVerts; ++i) {
+            const size_t next = (i + 1) % nVerts;
+            const Vec3& a = wVerts[f.vertexIndices[i]];
+            const Vec3& b = wVerts[f.vertexIndices[next]];
+            const Vec3& bi = insetWorld[next];
+            const Vec3& ai = insetWorld[i];
+
+            const Vec3 edgeMid = (a + b) * 0.5f;
+            const Vec3 outDir = normalize(edgeMid - wCenter);
+            const Vec3 bevelN = normalize(wn * 0.72f + outDir * 0.28f);
+            const Vec3 patchCenter = (a + b + ai + bi) * 0.25f;
+
+            float br, bg, bb;
+            shadeSurface(patchCenter, bevelN, camPos, lightPos,
+                         die.style.bodyR, die.style.bodyG, die.style.bodyB,
+                         0.36f, 26.0f, br, bg, bb);
+
+            bevelQuad[0] = project3D(a, viewW, viewH);
+            bevelQuad[1] = project3D(b, viewW, viewH);
+            bevelQuad[2] = project3D(bi, viewW, viewH);
+            bevelQuad[3] = project3D(ai, viewW, viewH);
+            fillConvexPoly(renderer, bevelQuad, 4, br, bg, bb, 1.0f);
+        }
+
+        // 2. Draw flat inset main face
+        float fr, fg, fb;
+        shadeSurface(wCenter, wn, camPos, lightPos,
+                     die.style.bodyR, die.style.bodyG, die.style.bodyB,
+                     0.20f, 44.0f, fr, fg, fb);
+        for (size_t i = 0; i < nVerts; ++i) {
+            screenPoly[i] = project3D(insetWorld[i], viewW, viewH);
+        }
+        fillConvexPoly(renderer, screenPoly, nVerts, fr, fg, fb, 1.0f);
+
+        // 3. Draw 3D-projected face numerals
+        const Vec3 L = normalize(lightPos - wCenter);
+        const float faceShade = 0.48f + 0.52f * std::max(0.0f, dot(wn, L));
+        const float rimR = std::min(1.0f, die.style.bodyR * faceShade * 1.18f);
+        const float rimG = std::min(1.0f, die.style.bodyG * faceShade * 1.18f);
+        const float rimB = std::min(1.0f, die.style.bodyB * faceShade * 1.18f);
+
+        if (die.type == DieType::D4) {
+            // Authentic top-reading D4: print each vertex's number near that corner, pointing toward the tip
+            const float glyphScale = h * 0.42f;
+            const float strokePx = std::clamp(h * 0.085f, 1.4f, 2.5f);
+            for (size_t i = 0; i < 3 && i < nVerts; ++i) {
+                const Vec3& cornerW = wVerts[f.vertexIndices[i]];
+                const Vec3 numOrigin = wCenter + (cornerW - wCenter) * 0.52f;
+                const Vec3 toCorner = normalize(cornerW - wCenter);
+                const Vec3 localV = -toCorner;
+                const Vec3 localU = normalize(cross(localV, wn));
+                const int val = f.cornerValues[i];
+                const bool isMax = (val == 4);
+                const float nr = (isMax ? die.style.onePipR : die.style.pipR) * faceShade;
+                const float ng = (isMax ? die.style.onePipG : die.style.pipG) * faceShade;
+                const float nb = (isMax ? die.style.onePipB : die.style.pipB) * faceShade;
+                drawFaceNumber3D(renderer, numOrigin, localU, localV, wn, lightPos,
+                                 val, false, glyphScale, strokePx,
+                                 nr, ng, nb, rimR, rimG, rimB, viewW, viewH);
+            }
+        } else {
+            const Vec3 wu = normalize(rotateVec(die.rot, f.uAxis));
+            const Vec3 wv = normalize(rotateVec(die.rot, f.vAxis));
+            const float glyphScale = (die.type == DieType::D20) ? (h * 0.44f)
+                                   : (die.type == DieType::D12) ? (h * 0.56f)
+                                   : (die.type == DieType::D10) ? (h * 0.50f)
+                                                                : (h * 0.58f); // D8
+            const float strokePx = (die.type == DieType::D20)
+                ? std::clamp(h * 0.075f, 1.3f, 2.2f)
+                : std::clamp(h * 0.092f, 1.5f, 2.7f);
+
+            // Slight optical shift for D10 kites toward the wider lower half of the kite
+            const Vec3 numOrigin = (die.type == DieType::D10)
+                ? (wCenter + wv * (h * 0.08f))
+                : wCenter;
+
+            const bool isAccent = (f.value == maxFaceVal);
+            const float nr = (isAccent ? die.style.onePipR : die.style.pipR) * faceShade;
+            const float ng = (isAccent ? die.style.onePipG : die.style.pipG) * faceShade;
+            const float nb = (isAccent ? die.style.onePipB : die.style.pipB) * faceShade;
+
+            drawFaceNumber3D(renderer, numOrigin, wu, wv, wn, lightPos,
+                             f.value, underline69, glyphScale, strokePx,
+                             nr, ng, nb, rimR, rimG, rimB, viewW, viewH);
+        }
+    }
+}
+
 } // namespace
 
 void DiceRenderer::drawDice(eatsbits::ui::BatchRenderer2D& renderer,
@@ -305,43 +557,60 @@ void DiceRenderer::drawDieShadow(eatsbits::ui::BatchRenderer2D& renderer,
                                  float viewW,
                                  float viewH,
                                  const eatsbits::ui::LightSource2D& light) const {
-    // Sample rounded corners so the projected shadow has soft rounded corners too
     const float h = die.halfExtent;
-    const float b = 0.78f;
     const Vec3 lightPos{light.x, light.y, std::max(380.0f, light.z)};
+    const auto& poly = getPolyhedronDef(die.type);
 
     std::vector<Point2D> shadowPts;
-    shadowPts.reserve(24);
-    for (int sx = -1; sx <= 1; sx += 2) {
-        for (int sy = -1; sy <= 1; sy += 2) {
-            for (int sz = -1; sz <= 1; sz += 2) {
-                const float fx = static_cast<float>(sx);
-                const float fy = static_cast<float>(sy);
-                const float fz = static_cast<float>(sz);
-                const Vec3 localPts[3] = {
-                    Vec3{fx, fy * b, fz * b} * h,
-                    Vec3{fx * b, fy, fz * b} * h,
-                    Vec3{fx * b, fy * b, fz} * h
-                };
-                for (const auto& lp : localPts) {
-                    const Vec3 wp = die.pos + rotateVec(die.rot, lp);
-                    const float dz = lightPos.z - wp.z;
-                    const float t = (dz > 1.0f) ? (wp.z / dz) : 0.0f;
-                    const Vec3 sp{
-                        wp.x + (wp.x - lightPos.x) * t,
-                        wp.y + (wp.y - lightPos.y) * t,
-                        0.0f
+    if (die.type == DieType::D6) {
+        // Sample rounded corners so the projected d6 shadow has soft rounded corners too
+        const float b = 0.78f;
+        shadowPts.reserve(24);
+        for (int sx = -1; sx <= 1; sx += 2) {
+            for (int sy = -1; sy <= 1; sy += 2) {
+                for (int sz = -1; sz <= 1; sz += 2) {
+                    const float fx = static_cast<float>(sx);
+                    const float fy = static_cast<float>(sy);
+                    const float fz = static_cast<float>(sz);
+                    const Vec3 localPts[3] = {
+                        Vec3{fx, fy * b, fz * b} * h,
+                        Vec3{fx * b, fy, fz * b} * h,
+                        Vec3{fx * b, fy * b, fz} * h
                     };
-                    shadowPts.push_back(project3D(sp, viewW, viewH));
+                    for (const auto& lp : localPts) {
+                        const Vec3 wp = die.pos + rotateVec(die.rot, lp);
+                        const float dz = lightPos.z - wp.z;
+                        const float t = (dz > 1.0f) ? (wp.z / dz) : 0.0f;
+                        const Vec3 sp{
+                            wp.x + (wp.x - lightPos.x) * t,
+                            wp.y + (wp.y - lightPos.y) * t,
+                            0.0f
+                        };
+                        shadowPts.push_back(project3D(sp, viewW, viewH));
+                    }
                 }
             }
+        }
+    } else {
+        shadowPts.reserve(poly.vertices.size());
+        for (const auto& lv : poly.vertices) {
+            const Vec3 wp = die.pos + rotateVec(die.rot, lv * h);
+            const float dz = lightPos.z - wp.z;
+            const float t = (dz > 1.0f) ? (wp.z / dz) : 0.0f;
+            const Vec3 sp{
+                wp.x + (wp.x - lightPos.x) * t,
+                wp.y + (wp.y - lightPos.y) * t,
+                0.0f
+            };
+            shadowPts.push_back(project3D(sp, viewW, viewH));
         }
     }
 
     const auto hull = convexHull2D(std::move(shadowPts));
     if (hull.size() < 3) return;
 
-    const float elev = std::max(0.0f, die.pos.z - die.halfExtent);
+    const float restZ = die.halfExtent * poly.restHeight;
+    const float elev = std::max(0.0f, die.pos.z - restZ);
     const float softness = 2.8f + elev * 0.12f;
     const float alphaFade = std::clamp(1.0f - elev / 380.0f, 0.25f, 1.0f);
 
@@ -356,6 +625,10 @@ void DiceRenderer::drawDieMesh(eatsbits::ui::BatchRenderer2D& renderer,
                                float viewW,
                                float viewH,
                                const eatsbits::ui::LightSource2D& light) const {
+    if (die.type != DieType::D6) {
+        drawPolyhedronMesh(renderer, die, viewW, viewH, light);
+        return;
+    }
     const Vec3 camPos{viewW * 0.5f, viewH * 0.5f, kCamZ};
     const Vec3 lightPos{light.x, light.y, std::max(420.0f, light.z)};
     const float h = die.halfExtent;

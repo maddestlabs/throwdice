@@ -9,13 +9,13 @@ set(CMAKE_CXX_SCAN_FOR_MODULES OFF)
 set(THROWDICE_WEB_BACKEND "WebGPU" CACHE STRING "Web rendering backend for Emscripten (WebGPU or WebGL2)")
 
 if(MSVC)
-    add_compile_options(/W4 /O2 /permissive- /wd4244 /wd4267 /wd4324 /openmp)
+    add_compile_options(/W4 /O2 /GL /Gy /GR- /permissive- /wd4244 /wd4267 /wd4324 /openmp)
     add_compile_definitions(_CRT_SECURE_NO_WARNINGS NOMINMAX WIN32_LEAN_AND_MEAN)
 elseif(EMSCRIPTEN)
-    add_compile_options(-Wall -Wextra -O3 -msimd128 -fwasm-exceptions)
+    add_compile_options(-Wall -Wextra -Oz -flto -msimd128 -fno-exceptions -fno-rtti)
     add_compile_definitions(NOMINMAX WIN32_LEAN_AND_MEAN)
 else()
-    add_compile_options(-Wall -Wextra -O3)
+    add_compile_options(-Wall -Wextra -Os -flto -fno-exceptions -fno-rtti)
     add_compile_definitions(NOMINMAX WIN32_LEAN_AND_MEAN)
 endif()
 
@@ -28,37 +28,21 @@ if(NOT EMSCRIPTEN)
     add_subdirectory(third_party/glfw EXCLUDE_FROM_ALL)
 endif()
 
-# 2. Minimal Eatscript Runtime (lexer, parser, evaluator, stdlib, bytecode pixel shader VM)
-add_library(eats_script STATIC
-    src/eatscript/lexer.cpp
-    src/eatscript/parser.cpp
-    src/eatscript/vm.cpp
-    src/eatscript/evaluator.cpp
-    src/eatscript/stdlib.cpp
-)
-target_include_directories(eats_script PUBLIC
-    ${CMAKE_CURRENT_SOURCE_DIR}/include
-)
-
-# 3. ThrowDice Core Library (Procedural 2D Renderer, Foley Audio, Multi-Touch, 3D Dice Physics & Rendering)
+# 2. ThrowDice Core Library (Procedural 2D Renderer, Native Surfaces, Foley Audio, Multi-Touch, 3D Dice Physics & Rendering)
 add_library(throwdice_core STATIC
     src/audio/audio_foley.cpp
+    src/config/table_config.cpp
     src/ui/batch_renderer_2d.cpp
-    src/ui/base64.cpp
-    src/ui/monospace_font_8x16.cpp
     src/ui/glyph/vector_font.cpp
-    src/render/card_canvas.cpp
     src/render/procedural_background.cpp
     src/input/multi_touch.cpp
     src/physics/dice_physics.cpp
     src/render/dice_renderer.cpp
-    third_party/stb/stb_image.c
 )
 target_include_directories(throwdice_core PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}/include
     ${CMAKE_CURRENT_SOURCE_DIR}/third_party/miniaudio
     ${CMAKE_CURRENT_SOURCE_DIR}/third_party/glfw/include
-    ${CMAKE_CURRENT_SOURCE_DIR}/third_party/stb
 )
 if(NOT EMSCRIPTEN)
     target_include_directories(throwdice_core PUBLIC
@@ -70,7 +54,6 @@ elseif(THROWDICE_WEB_BACKEND STREQUAL "WebGL2")
 else()
     target_compile_definitions(throwdice_core PUBLIC EATS_ENABLE_WEBGPU)
 endif()
-target_link_libraries(throwdice_core PUBLIC eats_script)
 
 if(EMSCRIPTEN)
     add_executable(throwdice_web src/main.cpp)
@@ -79,13 +62,14 @@ if(EMSCRIPTEN)
     target_link_libraries(throwdice_web PRIVATE throwdice_core)
 
     set(THROWDICE_EM_LINK_FLAGS
-        "-fwasm-exceptions"
+        "-Oz"
+        "-flto"
+        "-sFILESYSTEM=0"
         "-sUSE_GLFW=3"
         "-sALLOW_MEMORY_GROWTH=1"
-        "-sINITIAL_MEMORY=67108864"
-        "-sEXPORTED_RUNTIME_METHODS=['ccall','cwrap','addRunDependency','removeRunDependency']"
+        "-sINITIAL_MEMORY=33554432"
+        "-sEXPORTED_RUNTIME_METHODS=['addRunDependency','removeRunDependency']"
         "--shell-file" "${CMAKE_CURRENT_SOURCE_DIR}/web/index.html"
-        "--preload-file" "${CMAKE_CURRENT_SOURCE_DIR}/themes@themes"
     )
     if(THROWDICE_WEB_BACKEND STREQUAL "WebGL2")
         list(APPEND THROWDICE_EM_LINK_FLAGS "-sFULL_ES3=1" "-sMAX_WEBGL_VERSION=2" "-sMIN_WEBGL_VERSION=2")
@@ -106,9 +90,16 @@ else()
         target_link_libraries(throwdice_core PUBLIC pthread dl m)
     endif()
 
-    # 4. Main ThrowDice Native Executable
-    add_executable(throwdice src/main.cpp)
+    # 3. Main ThrowDice Native Executable
+    if(WIN32)
+        add_executable(throwdice WIN32 src/main.cpp resources/throwdice.rc)
+    else()
+        add_executable(throwdice src/main.cpp)
+    endif()
     target_link_libraries(throwdice PRIVATE throwdice_core)
+    if(MSVC)
+        target_link_options(throwdice PRIVATE /LTCG /OPT:REF /OPT:ICF /ENTRY:mainCRTStartup)
+    endif()
 
     if(WIN32)
         add_custom_command(TARGET throwdice POST_BUILD

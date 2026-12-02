@@ -7,7 +7,9 @@
     <meta name="apple-mobile-web-app-capable" content="yes" />
     <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
     <meta name="theme-color" content="#0b1812" />
-    <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect x='6' y='6' width='52' height='52' rx='12' fill='%23f5eed9' stroke='%23154c35' stroke-width='4'/%3E%3Ccircle cx='32' cy='32' r='8' fill='%23c22323'/%3E%3C/svg%3E" />
+    <link rel="icon" type="image/svg+xml" href="icon.svg" />
+    <link rel="icon" type="image/png" sizes="192x192" href="icon-192.png" />
+    <link rel="apple-touch-icon" sizes="192x192" href="icon-192.png" />
     <link rel="manifest" href="manifest.json" />
     <title>ThrowDice</title>
     <style>
@@ -322,6 +324,81 @@
                         motionActive = false;
                         showToast('Motion OFF');
                     }
+                }
+            };
+
+            // Persistent localStorage + shareable URL query parameter bridge
+            const STORAGE_KEY = 'throwdice.config.v1';
+            let lastSyncedQuery = '';
+
+            function buildShareUrl(queryStr) {
+                try {
+                    const url = new URL(window.location.href);
+                    const configKeys = ['table', 'theme', 'surface', 't', 'variant', 'option', 'finish', 'v', 'dice', 'pool', 'd'];
+                    for (const k of configKeys) url.searchParams.delete(k);
+                    if (queryStr) {
+                        const pairs = queryStr.split('&');
+                        for (const p of pairs) {
+                            const eq = p.indexOf('=');
+                            if (eq > 0) {
+                                url.searchParams.set(decodeURIComponent(p.slice(0, eq)), decodeURIComponent(p.slice(eq + 1)));
+                            }
+                        }
+                    }
+                    // Keep commas unescaped for clean, human-readable RPG dice URLs (e.g. ?dice=2d6,1d20)
+                    return url.toString().replace(/%2C/gi, ',');
+                } catch (_) {
+                    return window.location.href;
+                }
+            }
+
+            window.ThrowDiceStorage = {
+                loadSaved: function () {
+                    try {
+                        return window.localStorage.getItem(STORAGE_KEY) || '';
+                    } catch (_) {
+                        return '';
+                    }
+                },
+                loadUrlQuery: function () {
+                    try {
+                        if (window.location.search && window.location.search.length > 1) {
+                            return window.location.search;
+                        }
+                        if (window.location.hash && window.location.hash.indexOf('=') !== -1) {
+                            return window.location.hash;
+                        }
+                    } catch (_) {}
+                    return '';
+                },
+                save: function (iniText, queryStr) {
+                    try {
+                        if (typeof iniText === 'string' && iniText.length > 0) {
+                            window.localStorage.setItem(STORAGE_KEY, iniText);
+                        }
+                    } catch (_) {}
+                    if (typeof queryStr === 'string' && queryStr !== lastSyncedQuery) {
+                        lastSyncedQuery = queryStr;
+                        try {
+                            if (window.history && typeof window.history.replaceState === 'function') {
+                                window.history.replaceState(null, '', buildShareUrl(queryStr));
+                            }
+                        } catch (_) {}
+                    }
+                },
+                getShareUrl: function () {
+                    return buildShareUrl(lastSyncedQuery);
+                },
+                copyShareUrl: async function () {
+                    const url = buildShareUrl(lastSyncedQuery);
+                    try {
+                        if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+                            await navigator.clipboard.writeText(url);
+                            showToast('Share link copied');
+                            return true;
+                        }
+                    } catch (_) {}
+                    return false;
                 }
             };
 

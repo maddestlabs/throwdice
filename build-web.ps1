@@ -107,8 +107,13 @@ Write-Host "[ThrowDice Web] Building throwdice_web..." -ForegroundColor Cyan
 cmake --build $outDir --target throwdice_web --parallel
 if ($LASTEXITCODE -ne 0) { throw "Emscripten build failed." }
 
-# Copy PWA manifest alongside generated HTML/WASM
-Copy-Item -Path (Join-Path $PSScriptRoot "web\manifest.json") -Destination (Join-Path $PSScriptRoot "$outDir\manifest.json") -Force
+# Copy PWA manifest & app icons alongside generated HTML/WASM
+foreach ($asset in @("manifest.json", "icon.svg", "icon-192.png", "icon-512.png")) {
+    $srcAsset = Join-Path $PSScriptRoot "web\$asset"
+    if (Test-Path $srcAsset) {
+        Copy-Item -Path $srcAsset -Destination (Join-Path $PSScriptRoot "$outDir\$asset") -Force
+    }
+}
 
 $buildTimer.Stop()
 $elapsed = $buildTimer.Elapsed
@@ -122,9 +127,11 @@ Write-Host ("[ThrowDice Web] Built successfully in {0} ({1}s) -> {2}\" -f $forma
 $requiredFiles = @(
     @{ Name = "throwdice_web.wasm"; Role = "WASM Binary" },
     @{ Name = "throwdice_web.js";   Role = "JS Loader / Runtime" },
-    @{ Name = "throwdice_web.data"; Role = "Preloaded Assets (themes)" },
     @{ Name = "throwdice_web.html"; Role = "HTML Shell" },
-    @{ Name = "manifest.json";      Role = "PWA Manifest" }
+    @{ Name = "manifest.json";      Role = "PWA Manifest" },
+    @{ Name = "icon.svg";           Role = "App Icon (SVG)" },
+    @{ Name = "icon-192.png";       Role = "PWA / iOS Icon (192px)" },
+    @{ Name = "icon-512.png";       Role = "PWA Icon (512px)" }
 )
 
 Write-Host "------------------------------------------------------------------------------------------" -ForegroundColor DarkGray

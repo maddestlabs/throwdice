@@ -35,13 +35,54 @@ struct DieStyle {
     float onePipR{0.76f}, onePipG{0.14f}, onePipB{0.14f};
 };
 
+enum class DieType : uint8_t {
+    D4 = 0,
+    D6 = 1,
+    D8 = 2,
+    D10 = 3,
+    D12 = 4,
+    D20 = 5,
+};
+
+constexpr size_t kDieTypeCount = 6;
+constexpr std::array<DieType, kDieTypeCount> kAllDieTypes = {
+    DieType::D4, DieType::D6, DieType::D8, DieType::D10, DieType::D12, DieType::D20
+};
+
+const char* dieTypeLabel(DieType type) noexcept;
+int dieTypeSides(DieType type) noexcept;
+
+struct PolyhedronFace {
+    Vec3 normal{};
+    Vec3 uAxis{};
+    Vec3 vAxis{};
+    Vec3 center{};
+    std::vector<uint8_t> vertexIndices;
+    int value{1};
+    std::array<int, 3> cornerValues{0, 0, 0}; // D4: value printed near each of the 3 face corners
+};
+
+struct PolyhedronDef {
+    DieType type{DieType::D6};
+    std::vector<Vec3> vertices;       // Local collision/render vertices in units of halfExtent
+    std::vector<PolyhedronFace> faces;
+    float restHeight{1.0f};           // Inradius (resting center Z) in units of halfExtent
+    float boundRadius{1.18f};         // Bounding sphere factor for die-to-die separation
+    float inertiaFactor{0.6667f};     // I = inertiaFactor * mass * halfExtent^2
+    float settleDotThreshold{0.78f};  // Min dot(-normal, +Z) before face-settling torque engages
+    bool readFromBottomFace{false};   // True for D4 (flat base down, numbered apex up)
+};
+
+const PolyhedronDef& getPolyhedronDef(DieType type) noexcept;
+
 struct DieBody {
     int id{0};
+    DieType type{DieType::D6};
     Vec3 pos{640.0f, 360.0f, 28.0f};       // World position in tabletop pixels (z = height above felt, +z up)
     Vec3 vel{0.0f, 0.0f, 0.0f};            // Linear velocity (px/s)
     Quat rot{1.0f, 0.0f, 0.0f, 0.0f};      // Orientation quaternion
     Vec3 angVel{0.0f, 0.0f, 0.0f};         // Angular velocity (rad/s)
-    float halfExtent{26.0f};               // Cube half-size in tabletop pixels (~52px die)
+    float halfExtent{26.0f};               // Nominal die half-size in tabletop pixels (~52px d6)
     float mass{1.0f};
     float invMass{1.0f};
     float invInertia{0.0022f};
@@ -50,7 +91,8 @@ struct DieBody {
     bool grabbed{false};
     uint32_t ownerPointer{0};
     Vec3 grabTarget{0.0f, 0.0f, 0.0f};
-    int topValue{1};                       // 1..6 face currently pointing most upward (+Z)
+    Vec3 grabOffset{0.0f, 0.0f, 0.0f};
+    int topValue{1};                       // 1..N face currently rolled
     DieStyle style{};
 };
 
@@ -84,7 +126,8 @@ public:
     }
     void setImpactCallback(ImpactCallback cb) { onImpact_ = std::move(cb); }
 
-    int spawnDie(float x, float y, float z, const DieStyle& style, float halfExtent = 26.0f);
+    int spawnDie(float x, float y, float z, const DieStyle& style, float halfExtent = 26.0f, DieType type = DieType::D6);
+    size_t removeDiceByIds(const std::vector<int>& ids, size_t minRemaining = 1);
     void clear();
 
     /// Fixed-timestep integration (internally substeps at 120 Hz).
@@ -112,6 +155,7 @@ public:
     int hitTest(float x, float y) const noexcept;
 
     void grabDie(int index, uint32_t pointerId, float x, float y);
+    void grabDiceGroup(const std::vector<int>& dieIds, uint32_t pointerId, float x, float y);
     void moveGrabbedDie(uint32_t pointerId, float x, float y);
     void releaseGrabbedDie(uint32_t pointerId, float flickVx, float flickVy);
 

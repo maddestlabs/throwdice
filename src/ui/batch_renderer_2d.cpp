@@ -1,8 +1,5 @@
 #include "eatsbits/ui/batch_renderer_2d.hpp"
-#include "eatsbits/ui/monospace_font_8x16.hpp"
-#include "eatsbits/ui/base64.hpp"
 #include "eatsbits/tui/types.hpp"
-#include "stb_image.h"
 #include <cmath>
 #include <cstring>
 #include <algorithm>
@@ -70,22 +67,7 @@ public:
         atlasWidth_ = 1024;
         atlasHeight_ = 1024;
         fontAtlas_.assign(atlasWidth_ * atlasHeight_, 0);
-
-        // Populate dedicated 128x256 monospace font atlas directly from kMonospaceFont8x16
-        monospaceAtlas_.resize(128 * 256, 0);
-        for (int c = 0; c < 256; ++c) {
-            int glyphCol = c % 16;
-            int glyphRow = c / 16;
-            int originX = glyphCol * 8;
-            int originY = glyphRow * 16;
-            for (int y = 0; y < 16; ++y) {
-                uint8_t rowByte = kMonospaceFont8x16[c * 16 + y];
-                for (int x = 0; x < 8; ++x) {
-                    uint8_t alpha = (rowByte & (1 << (7 - x))) ? 255 : 0;
-                    monospaceAtlas_[(originY + y) * 128 + (originX + x)] = alpha;
-                }
-            }
-        }
+        monospaceAtlas_.clear();
 
         if (width > 0 && height > 0) {
             framebuffer_.assign(static_cast<size_t>(width) * height, 0xFF14171E);
@@ -7113,46 +7095,11 @@ uint32_t BatchRenderer2D::createTexture(int width, int height, const uint8_t* rg
     return handle;
 }
 
-uint32_t BatchRenderer2D::createTextureFromMemory(const void* data, size_t len) {
-    if (!data || len == 0) return 0;
-    int w = 0, h = 0, comp = 0;
-    stbi_uc* decoded = stbi_load_from_memory(static_cast<const stbi_uc*>(data), static_cast<int>(len), &w, &h, &comp, 4);
-    if (!decoded || w <= 0 || h <= 0) {
-        if (decoded) stbi_image_free(decoded);
-        return 0;
-    }
-    uint32_t handle = createTexture(w, h, decoded);
-    stbi_image_free(decoded);
-    return handle;
+uint32_t BatchRenderer2D::createTextureFromMemory(const void* /*data*/, size_t /*len*/) {
+    return 0;
 }
 
-uint32_t BatchRenderer2D::loadTextureFromUri(std::string_view uriOrPath) {
-    if (uriOrPath.empty()) return 0;
-
-    // 1. Try parsing as Data URI (e.g. data:image/png;base64,...)
-    auto parsed = parseDataUri(uriOrPath);
-    if (parsed && !parsed->data.empty()) {
-        uint32_t handle = createTextureFromMemory(parsed->data.data(), parsed->data.size());
-        if (handle > 0) return handle;
-    }
-
-    // 2. Try raw base64 decode if it could be base64
-    auto rawBytes = base64Decode(uriOrPath);
-    if (!rawBytes.empty()) {
-        uint32_t handle = createTextureFromMemory(rawBytes.data(), rawBytes.size());
-        if (handle > 0) return handle;
-    }
-
-    // 3. Fallback: try reading as local file
-    std::ifstream file(std::string(uriOrPath), std::ios::binary);
-    if (file.is_open()) {
-        std::vector<uint8_t> fileBytes((std::istreambuf_iterator<char>(file)),
-                                       std::istreambuf_iterator<char>());
-        if (!fileBytes.empty()) {
-            return createTextureFromMemory(fileBytes.data(), fileBytes.size());
-        }
-    }
-
+uint32_t BatchRenderer2D::loadTextureFromUri(std::string_view /*uriOrPath*/) {
     return 0;
 }
 
