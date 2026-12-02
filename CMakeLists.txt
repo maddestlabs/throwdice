@@ -113,6 +113,7 @@ if(EMSCRIPTEN)
     target_link_libraries(throwdice_web PRIVATE throwdice_core)
 
     set(THROWDICE_EM_LINK_FLAGS
+        "-fwasm-exceptions"
         "-sUSE_GLFW=3"
         "-sALLOW_MEMORY_GROWTH=1"
         "-sINITIAL_MEMORY=67108864"
