@@ -292,26 +292,6 @@ bool loadMaterialFromEats(const std::string& filePath, PbrTextureData& outTex, P
     std::string content((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
     file.close();
 
-    // Check if this package or script contains procedural Eatscript synthesis
-    if (isProceduralScript(content)) {
-        ProceduralPbrMaps maps;
-        ProceduralBakeOptions opts;
-        opts.width = 512;
-        opts.height = 512;
-        opts.overrideDimensions = true;
-        if (bakeProceduralPbrBundle(content, maps, opts)) {
-            outTex.width = maps.width;
-            outTex.height = maps.height;
-            outTex.color = std::move(maps.colorRgb);
-            outTex.normal = std::move(maps.normalRgb);
-            outTex.orm = std::move(maps.orm);
-            outTex.loaded = true;
-            std::cout << "[SolEngine] Successfully synthesized procedural theme script: " << filePath
-                      << " (" << outTex.width << "x" << outTex.height << ")\n";
-            return true;
-        }
-    }
-
     std::string scriptPart = content;
     std::string blobPart;
     size_t markerPos = content.find("__BLOB__");
@@ -868,7 +848,7 @@ bool bakeCanvasSurface(
             float sU1 = static_cast<float>(evaluator.getVariable("u1").asFloat());
             float sU2 = static_cast<float>(evaluator.getVariable("u2").asFloat());
             float sU3 = static_cast<float>(evaluator.getVariable("u3").asFloat());
-            canvas.applyShader(fnVal.funcDef.get(), "", 1, Suit::Spades, 1.0f, sU0, sU1, sU2, sU3);
+            canvas.applyShader(fnVal.funcDef.get(), "", 1.0f, sU0, sU1, sU2, sU3);
         }
     }
 
@@ -1518,10 +1498,7 @@ bool ProceduralBackgroundSystem::loadCustomThemeFromMemory(
     return false;
 }
 
-bool ProceduralBackgroundSystem::loadProceduralTheme(
-    const std::string& scriptPathOrSource,
-    const ProceduralBakeOptions& options
-) {
+bool ProceduralBackgroundSystem::loadProceduralTheme(const std::string& scriptPathOrSource) {
     if (!impl_) return false;
 
     std::string content = scriptPathOrSource;
@@ -1529,7 +1506,7 @@ bool ProceduralBackgroundSystem::loadProceduralTheme(
     if (std::filesystem::exists(scriptPathOrSource, ec)) {
         readTextFile(scriptPathOrSource, content);
     } else {
-        std::string resolved = resolveProceduralScriptPath(scriptPathOrSource);
+        std::string resolved = resolveThemePath(scriptPathOrSource);
         if (!resolved.empty() && std::filesystem::exists(resolved, ec)) {
             readTextFile(resolved, content);
         }
@@ -1559,74 +1536,12 @@ bool ProceduralBackgroundSystem::loadProceduralTheme(
         return true;
     }
 
-    if (impl_->activeCustomThemeDef.options.empty()) {
-        std::string pId, pName, pOptLbl;
-        float pLac = 0.0f, pBmp = 2.4f;
-        std::vector<ThemeOptionChoice> pOpts;
-        if (Impl::parseThemeMetadata(content, pId, pName, pLac, pBmp, pOptLbl, pOpts)) {
-            std::lock_guard<std::recursive_mutex> lock(impl_->cacheMutex);
-            impl_->activeCustomThemeDef.id = pId;
-            impl_->activeCustomThemeDef.name = pName;
-            impl_->activeCustomThemeDef.optionLabel = pOptLbl;
-            impl_->activeCustomThemeDef.options = std::move(pOpts);
-            impl_->activeCustomThemeDef.lacquer = pLac;
-            impl_->activeCustomThemeDef.reliefBump = pBmp;
-        }
-    }
-
-    const ThemeOptionChoice* initOpt = getActiveOption(impl_->activeCustomThemeDef);
-    ProceduralBakeOptions pbrOpts = options;
-    pbrOpts.width = 512;
-    pbrOpts.height = 512;
-    if (initOpt) {
-        pbrOpts.optionId = initOpt->id;
-        pbrOpts.u[0] = initOpt->u[0];
-        pbrOpts.u[1] = initOpt->u[1];
-        pbrOpts.u[2] = initOpt->u[2];
-        pbrOpts.u[3] = initOpt->u[3];
-    }
-
-    ProceduralPbrMaps maps;
-    if (!bakeProceduralPbrBundle(content, maps, pbrOpts)) {
-        std::cerr << "[SolEngine] Failed to synthesize procedural theme: " << maps.errorMessage << "\n";
-        return false;
-    }
-
-    PbrTextureData customTex;
-    customTex.width = maps.width;
-    customTex.height = maps.height;
-    customTex.color = std::move(maps.colorRgb);
-    customTex.normal = std::move(maps.normalRgb);
-    customTex.orm = std::move(maps.orm);
-    customTex.loaded = true;
-
-    const float normStr = (impl_->activeCustomThemeDef.reliefBump <= 0.05f) ? 0.0f : 1.35f;
-    PbrMaterialDef customDef{
-        "ProceduralTheme", "procedural",
-        0.0f, normStr, 0.25f, 0.22f, 0.85f,
-        1.0f, 1.0f, 1.0f
-    };
-
-    {
-        std::lock_guard<std::recursive_mutex> lock(impl_->cacheMutex);
-        impl_->customThemeLoaded = true;
-        impl_->isCanvasTheme = false;
-        impl_->canvasThemeSource = std::move(content);
-        impl_->customTexture = std::move(customTex);
-        impl_->customDef = customDef;
-        impl_->activeLacquer = impl_->activeCustomThemeDef.lacquer;
-        impl_->activeReliefBump = impl_->activeCustomThemeDef.reliefBump;
-        impl_->invalidate();
-    }
-    std::cout << "[SolEngine] Successfully loaded procedural theme ("
-              << impl_->customTexture.width << "x" << impl_->customTexture.height << ")\n";
-    return true;
+    return false;
 }
 
 bool ProceduralBackgroundSystem::loadCustomEatsTheme(const std::string& eatsFilePath) {
     if (!impl_) return false;
-    std::string resolved = resolveProceduralScriptPath(eatsFilePath);
-    if (resolved.empty()) resolved = resolveThemePath(eatsFilePath);
+    std::string resolved = resolveThemePath(eatsFilePath);
     if (resolved.empty()) resolved = eatsFilePath;
 
     {
@@ -1650,8 +1565,11 @@ bool ProceduralBackgroundSystem::loadCustomEatsTheme(const std::string& eatsFile
         }
     }
 
-    if (isProceduralScript(resolved)) {
-        return loadProceduralTheme(resolved);
+    if (lower.ends_with(".eats")) {
+        std::string content;
+        if (readTextFile(resolved, content) && hasCanvasBackground(content)) {
+            return loadProceduralTheme(resolved);
+        }
     }
 
     PbrMaterialDef customDef{
@@ -1783,27 +1701,6 @@ void ProceduralBackgroundSystem::renderBackground(
                     impl_->cachedW != bakeW ||
                     impl_->cachedH != bakeH ||
                     impl_->cachedBakedRgba.empty()) {
-                    if (impl_->cachedOption != impl_->currentOption && !impl_->canvasThemeSource.empty()) {
-                        ProceduralPbrMaps maps;
-                        ProceduralBakeOptions pbrOpts;
-                        pbrOpts.width = 512;
-                        pbrOpts.height = 512;
-                        if (optChoice) {
-                            pbrOpts.optionId = optChoice->id;
-                            pbrOpts.u[0] = optChoice->u[0];
-                            pbrOpts.u[1] = optChoice->u[1];
-                            pbrOpts.u[2] = optChoice->u[2];
-                            pbrOpts.u[3] = optChoice->u[3];
-                        }
-                        if (bakeProceduralPbrBundle(impl_->canvasThemeSource, maps, pbrOpts)) {
-                            impl_->customTexture.width = maps.width;
-                            impl_->customTexture.height = maps.height;
-                            impl_->customTexture.color = std::move(maps.colorRgb);
-                            impl_->customTexture.normal = std::move(maps.normalRgb);
-                            impl_->customTexture.orm = std::move(maps.orm);
-                            impl_->customTexture.loaded = true;
-                        }
-                    }
                     impl_->activeLacquer = themeDef->lacquer;
                     impl_->activeReliefBump = themeDef->reliefBump;
                     if (bakePbrSurface(impl_->customTexture, impl_->customDef, x, y, w, h,
@@ -1862,42 +1759,6 @@ void ProceduralBackgroundSystem::renderBackground(
                         impl_->cachedOption = impl_->currentOption;
                         impl_->cachedW = bakeW;
                         impl_->cachedH = bakeH;
-                    }
-                } else {
-                    impl_->activeLacquer = themeDef->lacquer;
-                    impl_->activeReliefBump = themeDef->reliefBump;
-                    ProceduralPbrMaps maps;
-                    ProceduralBakeOptions pbrOpts;
-                    pbrOpts.width = 512;
-                    pbrOpts.height = 512;
-                    if (optChoice) {
-                        pbrOpts.optionId = optChoice->id;
-                        pbrOpts.u[0] = optChoice->u[0];
-                        pbrOpts.u[1] = optChoice->u[1];
-                        pbrOpts.u[2] = optChoice->u[2];
-                        pbrOpts.u[3] = optChoice->u[3];
-                    }
-                    if (bakeProceduralPbrBundle(srcContent, maps, pbrOpts)) {
-                        PbrTextureData customTex;
-                        customTex.width = maps.width;
-                        customTex.height = maps.height;
-                        customTex.color = std::move(maps.colorRgb);
-                        customTex.normal = std::move(maps.normalRgb);
-                        customTex.orm = std::move(maps.orm);
-                        customTex.loaded = true;
-                        const float normStr = (themeDef->reliefBump <= 0.05f) ? 0.0f : 1.35f;
-                        PbrMaterialDef pbrDef{themeDef->name.c_str(), themeDef->id.c_str(), 0.0f, normStr, 0.25f, 0.22f, 0.85f, 1.0f, 1.0f, 1.0f};
-                        if (bakePbrSurface(customTex, pbrDef, x, y, w, h,
-                                           impl_->cachedBakedRgba, impl_->cachedW, impl_->cachedH,
-                                           optChoice, impl_->currentTint)) {
-                            r.invalidateBgTexture();
-                            impl_->cachedCustom = false;
-                            impl_->cachedSlug = themeDef->id;
-                            impl_->cachedTint = impl_->currentTint;
-                            impl_->cachedOption = impl_->currentOption;
-                            impl_->cachedW = bakeW;
-                            impl_->cachedH = bakeH;
-                        }
                     }
                 }
             }

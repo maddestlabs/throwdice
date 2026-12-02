@@ -3,7 +3,6 @@
 #include <cstdint>
 #include <string_view>
 #include "eatsbits/ui/batch_renderer_2d.hpp"
-#include "eatsbits/ui/theme.hpp"
 
 namespace eatsbits::ui::glyph {
 
@@ -33,16 +32,6 @@ void drawVectorText(BatchRenderer2D& r, float x, float y, float size,
 inline void drawVectorText(BatchRenderer2D& r, std::string_view text, float x, float y, float size,
                            float red, float green, float blue, float alpha = 1.0f) {
     drawVectorText(r, x, y, size, text, red, green, blue, alpha);
-}
-
-inline void drawVectorText(BatchRenderer2D& r, float x, float y, float size,
-                           std::string_view text, const Color& color) {
-    drawVectorText(r, x, y, size, text, color.r, color.g, color.b, color.a);
-}
-
-inline void drawVectorText(BatchRenderer2D& r, std::string_view text, float x, float y, float size,
-                           const Color& color) {
-    drawVectorText(r, x, y, size, text, color.r, color.g, color.b, color.a);
 }
 
 /// Returns the advance width of a string rendered with drawVectorText.

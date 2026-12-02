@@ -2,7 +2,6 @@
 #define SOLENGINE_PROCEDURAL_BACKGROUND_HPP
 
 #include "solengine/solitaire_types.hpp"
-#include "solengine/proctex_api.hpp"
 #include "eatsbits/ui/batch_renderer_2d.hpp"
 #include "eatsbits/ui/geometry.hpp"
 #include <cstdint>
@@ -171,13 +170,9 @@ public:
     [[nodiscard]] bool hasProceduralMaterial(TableThemeId theme) const noexcept;
 
     /**
-     * Load a procedural background theme directly from an .eat script or script source.
-     * Bakes the procedural PBR material in host memory and overrides the table surface.
+     * Load a canvas-based procedural background theme from an .eats script or script source.
      */
-    bool loadProceduralTheme(
-        const std::string& scriptPathOrSource,
-        const ProceduralBakeOptions& options = {}
-    );
+    bool loadProceduralTheme(const std::string& scriptPathOrSource);
 
     /**
      * Load a custom background theme directly from a single-file .eats package.

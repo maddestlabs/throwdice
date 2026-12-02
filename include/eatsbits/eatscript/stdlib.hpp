@@ -1,10 +1,6 @@
 #ifndef EATS_STDLIB_HPP
 #define EATS_STDLIB_HPP
 
-namespace eatsbits::abi {
-    class HostRegistry;
-}
-
 namespace eatsbits::eatscript {
     class Evaluator;
 
@@ -16,12 +12,7 @@ namespace eatsbits::eatscript {
      * - System: sys.version, sys.platform, sys.time, sys.clock, sys.sleep, sys.getenv, sys.cwd
      * - File I/O: fs.exists, fs.read_file, fs.write_file, fs.file_size, fs.list_dir
      */
-    void registerStandardLibrary(Evaluator& evaluator, abi::HostRegistry* hostRegistry = nullptr);
-
-    /**
-     * Registers standard host functions into a HostRegistry using C-compatible signatures.
-     */
-    void registerHostStdlib(abi::HostRegistry& hostRegistry);
+    void registerStandardLibrary(Evaluator& evaluator);
 }
 
 #endif // EATS_STDLIB_HPP

@@ -28,61 +28,29 @@ if(NOT EMSCRIPTEN)
     add_subdirectory(third_party/glfw EXCLUDE_FROM_ALL)
 endif()
 
-# 2. Standalone Eatscript Scripting & Host ABI Library (for procedural table themes)
+# 2. Minimal Eatscript Runtime (lexer, parser, evaluator, stdlib, bytecode pixel shader VM)
 add_library(eats_script STATIC
     src/eatscript/lexer.cpp
     src/eatscript/parser.cpp
     src/eatscript/vm.cpp
-    src/eatscript/wgsl_transpiler.cpp
-    src/eatscript/transpiler.cpp
     src/eatscript/evaluator.cpp
-    src/eatscript/host_abi.cpp
     src/eatscript/stdlib.cpp
-    src/eatscript/repl.cpp
-    src/eatscript/dispatch_scanner.cpp
 )
 target_include_directories(eats_script PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}/include
 )
 
-# 3. EatsTextures Procedural Synthesis Core (Table surfaces, dice PBR)
-add_library(eats_proctex_core STATIC
-    src/proctex/field_ops.cpp
-    src/proctex/proctex_runtime.cpp
-    src/proctex/png_io.cpp
-)
-target_include_directories(eats_proctex_core PUBLIC
-    ${CMAKE_CURRENT_SOURCE_DIR}/include
-    ${CMAKE_CURRENT_SOURCE_DIR}/third_party/stb
-)
-target_link_libraries(eats_proctex_core PUBLIC eats_script)
-if(NOT EMSCRIPTEN)
-    if(MSVC)
-        target_compile_options(eats_proctex_core PRIVATE /openmp)
-    else()
-        target_compile_options(eats_proctex_core PRIVATE -fopenmp)
-        target_link_libraries(eats_proctex_core PUBLIC -fopenmp)
-    endif()
-endif()
-
-# 4. ThrowDice Core Library (Procedural 2D Renderer, Foley Audio, Multi-Touch, 3D Dice Physics & Rendering)
+# 3. ThrowDice Core Library (Procedural 2D Renderer, Foley Audio, Multi-Touch, 3D Dice Physics & Rendering)
 add_library(throwdice_core STATIC
     src/audio/audio_foley.cpp
     src/ui/batch_renderer_2d.cpp
-    src/ui/svg_path.cpp
     src/ui/base64.cpp
     src/ui/monospace_font_8x16.cpp
-    src/ui/theme.cpp
-    src/ui/glyph/ebf_font.cpp
     src/ui/glyph/vector_font.cpp
-    src/ui/glyph/glyph_packs.cpp
     src/render/card_canvas.cpp
-    src/render/vector_binary.cpp
     src/render/procedural_background.cpp
-    src/render/proctex_api.cpp
     src/input/multi_touch.cpp
     src/physics/dice_physics.cpp
-    src/render/table_surface.cpp
     src/render/dice_renderer.cpp
     third_party/stb/stb_image.c
 )
@@ -90,9 +58,7 @@ target_include_directories(throwdice_core PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}/include
     ${CMAKE_CURRENT_SOURCE_DIR}/third_party/miniaudio
     ${CMAKE_CURRENT_SOURCE_DIR}/third_party/glfw/include
-    ${CMAKE_CURRENT_SOURCE_DIR}/third_party/glfw/deps
     ${CMAKE_CURRENT_SOURCE_DIR}/third_party/stb
-    ${CMAKE_CURRENT_SOURCE_DIR}/third_party/nanosvg
 )
 if(NOT EMSCRIPTEN)
     target_include_directories(throwdice_core PUBLIC
@@ -104,7 +70,7 @@ elseif(THROWDICE_WEB_BACKEND STREQUAL "WebGL2")
 else()
     target_compile_definitions(throwdice_core PUBLIC EATS_ENABLE_WEBGPU)
 endif()
-target_link_libraries(throwdice_core PUBLIC eats_script eats_proctex_core)
+target_link_libraries(throwdice_core PUBLIC eats_script)
 
 if(EMSCRIPTEN)
     add_executable(throwdice_web src/main.cpp)
@@ -140,7 +106,7 @@ else()
         target_link_libraries(throwdice_core PUBLIC pthread dl m)
     endif()
 
-    # 5. Main ThrowDice Native Executable
+    # 4. Main ThrowDice Native Executable
     add_executable(throwdice src/main.cpp)
     target_link_libraries(throwdice PRIVATE throwdice_core)
 

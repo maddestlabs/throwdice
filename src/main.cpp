@@ -50,20 +50,87 @@ struct HudButton {
     float h{0.0f};
     std::string label;
     bool active{false};
+    bool disabled{false};
+    float fontSize{12.5f};
     int actionId{0};
 
     [[nodiscard]] bool hitTest(float px, float py) const noexcept {
-        return px >= x && px <= (x + w) && py >= y && py <= (y + h);
+        return !disabled && px >= x && px <= (x + w) && py >= y && py <= (y + h);
     }
 };
 
 enum HudAction : int {
-    kActionToggleMotion = 1,
-    kActionRollAll      = 2,
-    kActionAddDie       = 3,
-    kActionRemoveDie    = 4,
-    kActionNextTable    = 5,
+    kActionToggleMotion  = 1,
+    kActionRollAll       = 2,
+    kActionAddDie        = 3,
+    kActionRemoveDie     = 4,
+    kActionNextTable     = 5,
+    kActionToggleOverlay = 6,
 };
+
+static void drawMiniDieIcon(eatsbits::ui::BatchRenderer2D& renderer,
+                            float x, float y, float size,
+                            const tabletop::physics::DieStyle& style,
+                            int value, float alpha) {
+    const float radius = std::max(3.0f, size * 0.2f);
+    renderer.drawRoundedRect(x, y, size, size, radius,
+                             style.bodyR, style.bodyG, style.bodyB, 0.95f * alpha);
+    renderer.drawRoundedRectOutline(x, y, size, size, radius,
+                                    0.95f, 0.97f, 0.95f, 0.28f * alpha, 1.0f);
+
+    const float lo = x + size * 0.27f;
+    const float mid = x + size * 0.50f;
+    const float hi = x + size * 0.73f;
+    const float top = y + size * 0.27f;
+    const float ctr = y + size * 0.50f;
+    const float bot = y + size * 0.73f;
+
+    const float pipR = (value == 1) ? style.onePipR : style.pipR;
+    const float pipG = (value == 1) ? style.onePipG : style.pipG;
+    const float pipB = (value == 1) ? style.onePipB : style.pipB;
+    const float r = (value == 1) ? (size * 0.135f) : (size * 0.095f);
+
+    auto pip = [&](float px, float py) {
+        renderer.drawCircle(px, py, r, pipR, pipG, pipB, 0.96f * alpha, 12);
+    };
+
+    switch (value) {
+        case 1:
+            pip(mid, ctr);
+            break;
+        case 2:
+            pip(lo, top);
+            pip(hi, bot);
+            break;
+        case 3:
+            pip(lo, top);
+            pip(mid, ctr);
+            pip(hi, bot);
+            break;
+        case 4:
+            pip(lo, top);
+            pip(hi, top);
+            pip(lo, bot);
+            pip(hi, bot);
+            break;
+        case 5:
+            pip(lo, top);
+            pip(hi, top);
+            pip(mid, ctr);
+            pip(lo, bot);
+            pip(hi, bot);
+            break;
+        case 6:
+        default:
+            pip(lo, top);
+            pip(hi, top);
+            pip(lo, ctr);
+            pip(hi, ctr);
+            pip(lo, bot);
+            pip(hi, bot);
+            break;
+    }
+}
 
 static solengine::SurfaceAcousticMaterial classifySurfaceMaterial(const std::string& themeId, const std::string& themeName) {
     std::string s = themeId + " " + themeName;
@@ -143,10 +210,14 @@ struct AppState {
     double lastImpactSoundTime{-1.0};
     bool prevSpace{false}, prevN{false}, prevC{false}, prevM{false};
     bool prevT{false}, prevO{false}, prevF11{false};
+    bool prevL{false}, prevTab{false};
     bool isFullscreen{false};
+    bool showDiceOverlay{false};
+    float overlayAlpha{0.0f};
     int savedWinX{100}, savedWinY{100}, savedWinW{1280}, savedWinH{720};
 
     std::vector<HudButton> hudButtons;
+    HudButton totalBadgeBtn{};
 
     [[nodiscard]] float dieHalfExtent() const noexcept {
         const float minDim = static_cast<float>(std::min(winW, winH));
@@ -273,36 +344,170 @@ struct AppState {
 
     void layoutHudButtons() {
         hudButtons.clear();
+        const bool compact = (winW < 540);
         const float btnH = 38.0f;
-        const float gap = 8.0f;
-        const float padX = 14.0f;
+        const float gap = compact ? 6.0f : 8.0f;
+        const float padX = compact ? 10.0f : 14.0f;
         const float fontSize = 12.5f;
+        const float symbolFontSize = 17.0f;
+        const float minTextBtnW = compact ? 50.0f : 62.0f;
+        const float stepperBtnW = compact ? 38.0f : 42.0f;
         const float y = static_cast<float>(winH) - btnH - 18.0f;
 
-        struct Spec { std::string label; bool active; int action; };
+        const size_t dieCount = diceWorld.dice().size();
+        const std::string motionLabel = compact
+            ? "MOTION"
+            : (diceWorld.motionEnabled() ? "MOTION: ON" : "MOTION: OFF");
+
+        struct Spec {
+            std::string label;
+            bool active;
+            bool disabled;
+            bool isStepper;
+            int action;
+        };
         const std::vector<Spec> specs = {
-            { diceWorld.motionEnabled() ? "MOTION: ON" : "MOTION: OFF", diceWorld.motionEnabled(), kActionToggleMotion },
-            { "ROLL", false, kActionRollAll },
-            { "+DIE", false, kActionAddDie },
-            { "-DIE", false, kActionRemoveDie },
-            { "TABLE", false, kActionNextTable },
+            { motionLabel, diceWorld.motionEnabled(), false, false, kActionToggleMotion },
+            { "ROLL", false, false, false, kActionRollAll },
+            { "-", false, dieCount <= 1, true, kActionRemoveDie },
+            { "+", false, dieCount >= 12, true, kActionAddDie },
+            { "LIST", showDiceOverlay, false, false, kActionToggleOverlay },
+            { "TABLE", false, false, false, kActionNextTable },
         };
 
         float totalW = 0.0f;
         std::vector<float> widths;
         widths.reserve(specs.size());
         for (const auto& s : specs) {
-            const float tw = eatsbits::ui::glyph::getVectorTextWidth(fontSize, s.label);
-            const float bw = std::max(64.0f, tw + padX * 2.0f);
+            float bw = stepperBtnW;
+            if (!s.isStepper) {
+                const float tw = eatsbits::ui::glyph::getVectorTextWidth(fontSize, s.label);
+                bw = std::max(minTextBtnW, tw + padX * 2.0f);
+            }
             widths.push_back(bw);
             totalW += bw;
         }
         totalW += gap * static_cast<float>(specs.size() - 1);
 
-        float curX = std::max(12.0f, (static_cast<float>(winW) - totalW) * 0.5f);
+        float curX = std::max(10.0f, (static_cast<float>(winW) - totalW) * 0.5f);
         for (size_t i = 0; i < specs.size(); ++i) {
-            hudButtons.push_back(HudButton{curX, y, widths[i], btnH, specs[i].label, specs[i].active, specs[i].action});
+            hudButtons.push_back(HudButton{
+                curX, y, widths[i], btnH,
+                specs[i].label, specs[i].active, specs[i].disabled,
+                specs[i].isStepper ? symbolFontSize : fontSize,
+                specs[i].action
+            });
             curX += widths[i] + gap;
+        }
+
+        // Top-right TOTAL badge also acts as a quick toggle for the dice breakdown overlay
+        const std::string diceStatus = diceWorld.allSettled()
+            ? ("TOTAL: " + std::to_string(diceWorld.totalValue()))
+            : "ROLLING...";
+        const float badgeTextW = eatsbits::ui::glyph::getVectorTextWidth(fontSize, diceStatus);
+        const float badgeW = std::max(128.0f, badgeTextW + 28.0f);
+        const float badgeX = static_cast<float>(winW) - badgeW - 14.0f;
+        totalBadgeBtn = HudButton{
+            badgeX, 14.0f, badgeW, 32.0f,
+            diceStatus, showDiceOverlay, false, fontSize, kActionToggleOverlay
+        };
+    }
+
+    void drawDiceOverlay() {
+        if (overlayAlpha <= 0.005f) return;
+
+        const auto& dice = diceWorld.dice();
+        const size_t count = dice.size();
+        const bool allSettled = diceWorld.allSettled();
+        const float a = overlayAlpha;
+        const float slideY = (1.0f - a) * -8.0f;
+
+        const int cols = (count > 6) ? 2 : 1;
+        const int rows = std::max(1, static_cast<int>((count + static_cast<size_t>(cols) - 1) / static_cast<size_t>(cols)));
+        const float cellW = (cols == 2) ? 114.0f : 194.0f;
+        const float colGap = 10.0f;
+        const float padX = 14.0f;
+        const float padY = 11.0f;
+        const float headerH = 22.0f;
+        const float rowH = 28.0f;
+        const float footerH = 30.0f;
+
+        const float panelW = padX * 2.0f + cellW * static_cast<float>(cols) + (cols > 1 ? colGap : 0.0f);
+        const float panelH = padY * 2.0f + headerH + static_cast<float>(rows) * rowH + footerH;
+        const float panelX = std::max(14.0f, static_cast<float>(winW) - panelW - 14.0f);
+        const float panelY = 54.0f + slideY;
+
+        // Semi-transparent glass panel
+        renderer.drawRoundedRect(panelX, panelY, panelW, panelH, 12.0f, 0.04f, 0.08f, 0.06f, 0.76f * a);
+        renderer.drawRoundedRectOutline(panelX, panelY, panelW, panelH, 12.0f, 0.42f, 0.92f, 0.70f, 0.34f * a, 1.25f);
+
+        // Header
+        const float headerY = panelY + padY;
+        const std::string headerLeft = "DICE (" + std::to_string(count) + ")";
+        eatsbits::ui::glyph::drawVectorText(renderer, panelX + padX, headerY + 2.0f, 11.0f, headerLeft,
+                                            0.76f, 0.86f, 0.80f, 0.88f * a);
+
+        const std::string statusRight = allSettled ? "SETTLED" : "ROLLING";
+        const float statusW = eatsbits::ui::glyph::getVectorTextWidth(10.5f, statusRight);
+        if (allSettled) {
+            eatsbits::ui::glyph::drawVectorText(renderer, panelX + panelW - padX - statusW, headerY + 2.5f, 10.5f,
+                                                statusRight, 0.45f, 0.94f, 0.72f, 0.90f * a);
+        } else {
+            eatsbits::ui::glyph::drawVectorText(renderer, panelX + panelW - padX - statusW, headerY + 2.5f, 10.5f,
+                                                statusRight, 0.96f, 0.82f, 0.42f, 0.92f * a);
+        }
+
+        const float topDivY = headerY + headerH - 3.0f;
+        renderer.drawLine(panelX + padX, topDivY, panelX + panelW - padX, topDivY,
+                          0.78f, 0.88f, 0.82f, 0.16f * a, 1.0f);
+
+        // Dice rows
+        const float listTopY = headerY + headerH;
+        const float iconSize = 20.0f;
+        for (size_t i = 0; i < count; ++i) {
+            const auto& d = dice[i];
+            const int r = static_cast<int>(i) / cols;
+            const int c = static_cast<int>(i) % cols;
+            const float cx = panelX + padX + static_cast<float>(c) * (cellW + colGap);
+            const float cy = listTopY + static_cast<float>(r) * rowH;
+
+            drawMiniDieIcon(renderer, cx, cy + (rowH - iconSize) * 0.5f, iconSize, d.style, d.topValue, a);
+
+            const std::string idxLabel = "#" + std::to_string(i + 1);
+            eatsbits::ui::glyph::drawVectorText(renderer, cx + iconSize + 8.0f, cy + (rowH - 11.5f) * 0.5f,
+                                                11.5f, idxLabel, 0.76f, 0.84f, 0.79f, 0.82f * a);
+
+            const std::string valText = std::to_string(d.topValue);
+            const float valFontSize = 14.0f;
+            const float valW = eatsbits::ui::glyph::getVectorTextWidth(valFontSize, valText);
+            const bool dieSettled = d.sleeping && !d.grabbed;
+            if (dieSettled) {
+                eatsbits::ui::glyph::drawVectorText(renderer, cx + cellW - valW - 2.0f, cy + (rowH - valFontSize) * 0.5f,
+                                                    valFontSize, valText, 0.93f, 0.98f, 0.95f, 0.98f * a);
+            } else {
+                eatsbits::ui::glyph::drawVectorText(renderer, cx + cellW - valW - 2.0f, cy + (rowH - valFontSize) * 0.5f,
+                                                    valFontSize, valText, 0.96f, 0.82f, 0.42f, 0.92f * a);
+            }
+        }
+
+        // Footer divider & Total
+        const float botDivY = listTopY + static_cast<float>(rows) * rowH + 3.0f;
+        renderer.drawLine(panelX + padX, botDivY, panelX + panelW - padX, botDivY,
+                          0.78f, 0.88f, 0.82f, 0.22f * a, 1.0f);
+
+        const float footerY = botDivY + 7.0f;
+        eatsbits::ui::glyph::drawVectorText(renderer, panelX + padX, footerY + 2.0f, 12.0f, "TOTAL",
+                                            0.78f, 0.88f, 0.82f, 0.92f * a);
+
+        const std::string totalStr = std::to_string(diceWorld.totalValue());
+        const float totalFontSize = 15.5f;
+        const float totalTextW = eatsbits::ui::glyph::getVectorTextWidth(totalFontSize, totalStr);
+        if (allSettled) {
+            eatsbits::ui::glyph::drawVectorText(renderer, panelX + panelW - padX - totalTextW, footerY,
+                                                totalFontSize, totalStr, 0.45f, 0.94f, 0.72f, 0.98f * a);
+        } else {
+            eatsbits::ui::glyph::drawVectorText(renderer, panelX + panelW - padX - totalTextW, footerY,
+                                                totalFontSize, totalStr, 0.96f, 0.82f, 0.42f, 0.95f * a);
         }
     }
 
@@ -329,6 +534,10 @@ struct AppState {
                 }
                 break;
             }
+            case kActionToggleOverlay:
+                showDiceOverlay = !showDiceOverlay;
+                foley.triggerSound(solengine::FoleySound::Snap, 0.42f, 0.0f, showDiceOverlay ? 1.2f : 0.9f);
+                break;
             default:
                 break;
         }
@@ -381,6 +590,14 @@ struct AppState {
         if (keyT && !prevT) handleHudAction(kActionNextTable);
         prevT = keyT;
 
+        const bool keyL = (glfwGetKey(window, GLFW_KEY_L) == GLFW_PRESS);
+        if (keyL && !prevL) handleHudAction(kActionToggleOverlay);
+        prevL = keyL;
+
+        const bool keyTab = (glfwGetKey(window, GLFW_KEY_TAB) == GLFW_PRESS);
+        if (keyTab && !prevTab) handleHudAction(kActionToggleOverlay);
+        prevTab = keyTab;
+
         const bool keyO = (glfwGetKey(window, GLFW_KEY_O) == GLFW_PRESS);
         if (keyO && !prevO) {
             auto& bgSystem = solengine::ProceduralBackgroundSystem::instance();
@@ -416,11 +633,17 @@ struct AppState {
         for (const auto& ev : touch.events()) {
             if (ev.type == tabletop::input::PointerEventType::Down) {
                 bool handledHud = false;
-                for (const auto& btn : hudButtons) {
-                    if (btn.hitTest(ev.x, ev.y)) {
-                        handleHudAction(btn.actionId);
-                        handledHud = true;
-                        break;
+                if (totalBadgeBtn.hitTest(ev.x, ev.y)) {
+                    handleHudAction(totalBadgeBtn.actionId);
+                    handledHud = true;
+                }
+                if (!handledHud) {
+                    for (const auto& btn : hudButtons) {
+                        if (btn.hitTest(ev.x, ev.y)) {
+                            handleHudAction(btn.actionId);
+                            handledHud = true;
+                            break;
+                        }
                     }
                 }
                 if (handledHud) continue;
@@ -445,6 +668,15 @@ struct AppState {
 
         // Step 3D rigid-body dice simulation (includes continuous accelerometer when enabled)
         diceWorld.step(dt);
+
+        // Smoothly animate dice breakdown overlay opacity
+        const float targetOverlayAlpha = showDiceOverlay ? 1.0f : 0.0f;
+        const float alphaStep = dt * 9.0f;
+        if (overlayAlpha < targetOverlayAlpha) {
+            overlayAlpha = std::min(targetOverlayAlpha, overlayAlpha + alphaStep);
+        } else if (overlayAlpha > targetOverlayAlpha) {
+            overlayAlpha = std::max(targetOverlayAlpha, overlayAlpha - alphaStep);
+        }
 
         // Render Frame
         auto& bgSystem = solengine::ProceduralBackgroundSystem::instance();
@@ -483,36 +715,51 @@ struct AppState {
             eatsbits::ui::glyph::drawVectorText(renderer, 28.0f, 23.0f, fontSize, surfaceText, 0.90f, 0.94f, 0.91f, 0.96f);
         }
 
-        const std::string diceStatus = diceWorld.allSettled()
-            ? ("TOTAL: " + std::to_string(diceWorld.totalValue()))
-            : "ROLLING...";
-        const float badgeTextW = eatsbits::ui::glyph::getVectorTextWidth(fontSize, diceStatus);
-        const float badgeW = std::max(128.0f, badgeTextW + 28.0f);
-        const float badgeX = static_cast<float>(winW) - badgeW - 14.0f;
-        renderer.drawRoundedRect(badgeX, 14.0f, badgeW, 32.0f, 8.0f, 0.04f, 0.08f, 0.06f, 0.78f);
-        renderer.drawRoundedRectOutline(badgeX, 14.0f, badgeW, 32.0f, 8.0f, 0.78f, 0.86f, 0.80f, 0.18f, 1.0f);
-        if (diceWorld.allSettled()) {
-            eatsbits::ui::glyph::drawVectorText(renderer, badgeX + 14.0f, 23.0f, fontSize, diceStatus, 0.45f, 0.94f, 0.72f, 0.98f);
+        if (totalBadgeBtn.active) {
+            renderer.drawRoundedRect(totalBadgeBtn.x, totalBadgeBtn.y, totalBadgeBtn.w, totalBadgeBtn.h, 8.0f,
+                                     0.10f, 0.30f, 0.22f, 0.86f);
+            renderer.drawRoundedRectOutline(totalBadgeBtn.x, totalBadgeBtn.y, totalBadgeBtn.w, totalBadgeBtn.h, 8.0f,
+                                            0.42f, 0.92f, 0.70f, 0.55f, 1.5f);
         } else {
-            eatsbits::ui::glyph::drawVectorText(renderer, badgeX + 14.0f, 23.0f, fontSize, diceStatus, 0.96f, 0.82f, 0.42f, 0.98f);
+            renderer.drawRoundedRect(totalBadgeBtn.x, totalBadgeBtn.y, totalBadgeBtn.w, totalBadgeBtn.h, 8.0f,
+                                     0.04f, 0.08f, 0.06f, 0.78f);
+            renderer.drawRoundedRectOutline(totalBadgeBtn.x, totalBadgeBtn.y, totalBadgeBtn.w, totalBadgeBtn.h, 8.0f,
+                                            0.78f, 0.86f, 0.80f, 0.18f, 1.0f);
+        }
+        const float badgeTextW = eatsbits::ui::glyph::getVectorTextWidth(totalBadgeBtn.fontSize, totalBadgeBtn.label);
+        const float badgeTx = totalBadgeBtn.x + (totalBadgeBtn.w - badgeTextW) * 0.5f;
+        if (diceWorld.allSettled()) {
+            eatsbits::ui::glyph::drawVectorText(renderer, badgeTx, 23.0f, totalBadgeBtn.fontSize, totalBadgeBtn.label,
+                                                0.45f, 0.94f, 0.72f, 0.98f);
+        } else {
+            eatsbits::ui::glyph::drawVectorText(renderer, badgeTx, 23.0f, totalBadgeBtn.fontSize, totalBadgeBtn.label,
+                                                0.96f, 0.82f, 0.42f, 0.98f);
         }
 
-        // 5. Bottom touch-friendly HUD buttons (Motion toggle, Roll, +Die, -Die, Table)
+        // 4b. Semi-transparent floating dice breakdown overlay (click-through)
+        drawDiceOverlay();
+
+        // 5. Bottom touch-friendly HUD buttons (Motion, Roll, -, +, List, Table)
         for (const auto& btn : hudButtons) {
-            if (btn.active) {
+            if (btn.disabled) {
+                renderer.drawRoundedRect(btn.x, btn.y, btn.w, btn.h, 10.0f, 0.04f, 0.07f, 0.06f, 0.48f);
+                renderer.drawRoundedRectOutline(btn.x, btn.y, btn.w, btn.h, 10.0f, 0.78f, 0.86f, 0.80f, 0.10f, 1.0f);
+            } else if (btn.active) {
                 renderer.drawRoundedRect(btn.x, btn.y, btn.w, btn.h, 10.0f, 0.10f, 0.30f, 0.22f, 0.86f);
                 renderer.drawRoundedRectOutline(btn.x, btn.y, btn.w, btn.h, 10.0f, 0.42f, 0.92f, 0.70f, 0.55f, 1.5f);
             } else {
                 renderer.drawRoundedRect(btn.x, btn.y, btn.w, btn.h, 10.0f, 0.04f, 0.08f, 0.06f, 0.78f);
                 renderer.drawRoundedRectOutline(btn.x, btn.y, btn.w, btn.h, 10.0f, 0.78f, 0.86f, 0.80f, 0.22f, 1.0f);
             }
-            const float tw = eatsbits::ui::glyph::getVectorTextWidth(fontSize, btn.label);
+            const float tw = eatsbits::ui::glyph::getVectorTextWidth(btn.fontSize, btn.label);
             const float tx = btn.x + (btn.w - tw) * 0.5f;
-            const float ty = btn.y + (btn.h - fontSize) * 0.5f - 1.0f;
-            if (btn.active) {
-                eatsbits::ui::glyph::drawVectorText(renderer, tx, ty, fontSize, btn.label, 0.55f, 0.98f, 0.78f, 0.98f);
+            const float ty = btn.y + (btn.h - btn.fontSize) * 0.5f - 1.0f;
+            if (btn.disabled) {
+                eatsbits::ui::glyph::drawVectorText(renderer, tx, ty, btn.fontSize, btn.label, 0.65f, 0.72f, 0.68f, 0.42f);
+            } else if (btn.active) {
+                eatsbits::ui::glyph::drawVectorText(renderer, tx, ty, btn.fontSize, btn.label, 0.55f, 0.98f, 0.78f, 0.98f);
             } else {
-                eatsbits::ui::glyph::drawVectorText(renderer, tx, ty, fontSize, btn.label, 0.92f, 0.95f, 0.93f, 0.96f);
+                eatsbits::ui::glyph::drawVectorText(renderer, tx, ty, btn.fontSize, btn.label, 0.92f, 0.95f, 0.93f, 0.96f);
             }
         }
 
@@ -580,6 +827,13 @@ EMSCRIPTEN_KEEPALIVE
 void throwdice_next_table() {
     if (g_app) {
         g_app->handleHudAction(kActionNextTable);
+    }
+}
+
+EMSCRIPTEN_KEEPALIVE
+void throwdice_toggle_overlay() {
+    if (g_app) {
+        g_app->handleHudAction(kActionToggleOverlay);
     }
 }
 

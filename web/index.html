@@ -29,6 +29,10 @@
             overscroll-behavior: none;
         }
         #canvas {
+            position: fixed;
+            top: 50%;
+            left: 50%;
+            transform: translate(-50%, -50%);
             display: block;
             width: 100vw;
             height: 100dvh;
@@ -180,8 +184,26 @@
 
             const isAppleMobile = /iPad|iPhone|iPod/.test(navigator.userAgent) ||
                 (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+            const isMobileDevice = isAppleMobile ||
+                /Android|webOS|iPhone|iPod|BlackBerry|IEMobile|Opera Mini/i.test(navigator.userAgent);
+            const isPhoneSized = Math.min(window.screen.width || window.innerWidth,
+                window.screen.height || window.innerHeight) <= 560;
+            const shouldLockPortrait = isMobileDevice && isPhoneSized;
             const needsIOSPermission = typeof DeviceMotionEvent !== 'undefined' &&
                 typeof DeviceMotionEvent.requestPermission === 'function';
+
+            let virtualRotateDeg = 0;
+            let lastSentResizeKey = '';
+
+            function tryLockNativeOrientation() {
+                if (!shouldLockPortrait) return;
+                try {
+                    if (screen.orientation && typeof screen.orientation.lock === 'function') {
+                        const p = screen.orientation.lock('portrait');
+                        if (p && typeof p.catch === 'function') p.catch(() => {});
+                    }
+                } catch (_) {}
+            }
 
             function showToast(msg) {
                 toast.textContent = msg;
@@ -202,6 +224,10 @@
 
             // Remap device-frame (+X right, +Y up, +Z out) to tabletop screen-frame (+X right, +Y down, +Z out)
             function remapToTabletop(dx, dy, dz) {
+                if (virtualRotateDeg !== 0) {
+                    // Canvas is counter-rotated back to physical portrait (angle 0)
+                    return [dx, -dy, dz];
+                }
                 const angle = ((getScreenAngle() % 360) + 360) % 360;
                 if (angle === 90) {
                     return [-dy, -dx, dz];
@@ -301,6 +327,7 @@
 
             btnEnable.addEventListener('click', async () => {
                 overlay.classList.add('hidden');
+                tryLockNativeOrientation();
                 const ok = await requestMotionAccess();
                 if (!ok && wasmReady && Module._throwdice_set_motion_enabled) {
                     motionActive = false;
@@ -310,6 +337,7 @@
 
             btnTouchOnly.addEventListener('click', () => {
                 overlay.classList.add('hidden');
+                tryLockNativeOrientation();
                 motionActive = false;
                 if (wasmReady && Module._throwdice_set_motion_enabled) {
                     Module._throwdice_set_motion_enabled(0);
@@ -327,13 +355,23 @@
             function forwardPointer(typeCode, ev) {
                 if (!wasmReady || !Module._throwdice_pointer_event) return;
                 const rect = canvas.getBoundingClientRect();
-                const x = ev.clientX - rect.left;
-                const y = ev.clientY - rect.top;
+                const rx = ev.clientX - rect.left;
+                const ry = ev.clientY - rect.top;
+                let x = rx;
+                let y = ry;
+                if (virtualRotateDeg === -90) {
+                    x = rect.height - ry;
+                    y = rx;
+                } else if (virtualRotateDeg === 90) {
+                    x = ry;
+                    y = rect.width - rx;
+                }
                 Module._throwdice_pointer_event(typeCode, ev.pointerId >>> 0, pointerKindCode(ev.pointerType), x, y, ev.button | 0);
             }
 
             canvas.addEventListener('pointerdown', (ev) => {
                 ev.preventDefault();
+                tryLockNativeOrientation();
                 try { canvas.setPointerCapture(ev.pointerId); } catch (_) {}
                 forwardPointer(0, ev);
             }, { passive: false });
@@ -356,8 +394,26 @@
 
             function syncCanvasSize() {
                 const dpr = Math.min(window.devicePixelRatio || 1, 2.5);
-                const cssW = Math.max(1, Math.round(window.innerWidth));
-                const cssH = Math.max(1, Math.round(window.innerHeight));
+                const rawW = Math.max(1, Math.round(window.innerWidth));
+                const rawH = Math.max(1, Math.round(window.innerHeight));
+
+                let cssW = rawW;
+                let cssH = rawH;
+                if (shouldLockPortrait && rawW > rawH) {
+                    const angle = ((getScreenAngle() % 360) + 360) % 360;
+                    virtualRotateDeg = (angle === 270) ? 90 : -90;
+                    cssW = rawH;
+                    cssH = rawW;
+                    canvas.style.width = cssW + 'px';
+                    canvas.style.height = cssH + 'px';
+                    canvas.style.transform = 'translate(-50%, -50%) rotate(' + virtualRotateDeg + 'deg)';
+                } else {
+                    virtualRotateDeg = 0;
+                    canvas.style.width = cssW + 'px';
+                    canvas.style.height = cssH + 'px';
+                    canvas.style.transform = 'translate(-50%, -50%)';
+                }
+
                 const fbW = Math.max(1, Math.round(cssW * dpr));
                 const fbH = Math.max(1, Math.round(cssH * dpr));
                 if (canvas.width !== fbW || canvas.height !== fbH) {
@@ -365,12 +421,25 @@
                     canvas.height = fbH;
                 }
                 if (wasmReady && Module._throwdice_resize) {
-                    Module._throwdice_resize(cssW, cssH, fbW, fbH);
+                    const resizeKey = cssW + 'x' + cssH + '@' + fbW + 'x' + fbH;
+                    if (resizeKey !== lastSentResizeKey) {
+                        lastSentResizeKey = resizeKey;
+                        Module._throwdice_resize(cssW, cssH, fbW, fbH);
+                    }
                 }
             }
 
             window.addEventListener('resize', syncCanvasSize);
-            window.addEventListener('orientationchange', () => setTimeout(syncCanvasSize, 120));
+            window.addEventListener('orientationchange', () => {
+                syncCanvasSize();
+                setTimeout(syncCanvasSize, 120);
+            });
+            if (screen.orientation && typeof screen.orientation.addEventListener === 'function') {
+                screen.orientation.addEventListener('change', () => {
+                    syncCanvasSize();
+                    setTimeout(syncCanvasSize, 120);
+                });
+            }
             syncCanvasSize();
 
             window.Module = {

@@ -12,8 +12,8 @@
 - **Procedural Surfaces & Foley Audio**: Built-in Eatscript table themes (`themes/*.eats`) paired with real-time synthesized clacks and surface thuds.
 
 ## Controls
-- **Touch / Mouse**: Drag & flick dice, tap bottom HUD buttons (`MOTION`, `ROLL`, `+DIE`, `-DIE`, `TABLE`).
-- **Desktop Keyboard**: `SPACE` Roll All, `N` Add Die, `C` Reset Dice, `M` Toggle Motion, `T` Cycle Table, `O` Cycle Theme Variant, `F11` Fullscreen, `ESC` Quit.
+- **Touch / Mouse**: Drag & flick dice, tap bottom HUD buttons (`MOTION`, `ROLL`, `-`, `+`, `LIST`, `TABLE`) or the top-right `TOTAL` badge to toggle the live dice breakdown overlay.
+- **Desktop Keyboard**: `SPACE` Roll All, `N` Add Die, `C` Reset Dice, `M` Toggle Motion, `L` / `TAB` Toggle Dice List Overlay, `T` Cycle Table, `O` Cycle Theme Variant, `F11` Fullscreen, `ESC` Quit.
 
 ## Building
 

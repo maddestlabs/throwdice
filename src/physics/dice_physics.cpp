@@ -5,6 +5,75 @@
 
 namespace tabletop::physics {
 
+namespace {
+
+constexpr float kRenderCamZ = 1450.0f;
+
+struct FrustumWall {
+    Vec3 normal;
+    float planeDist;
+};
+
+struct SafeMargins {
+    float left;
+    float right;
+    float top;
+    float bottom;
+};
+
+SafeMargins computeSafeMargins(float boundsW, float boundsH) noexcept {
+    return {
+        std::min(22.0f, boundsW * 0.10f),
+        std::min(22.0f, boundsW * 0.10f),
+        std::min(58.0f, boundsH * 0.16f),
+        std::min(68.0f, boundsH * 0.18f)
+    };
+}
+
+std::array<FrustumWall, 4> computeFrustumWalls(float boundsW, float boundsH) noexcept {
+    const auto m = computeSafeMargins(boundsW, boundsH);
+    const float cx = boundsW * 0.5f;
+    const float cy = boundsH * 0.5f;
+    const float rightX = boundsW - m.right;
+    const float botY = boundsH - m.bottom;
+
+    const float dxL = std::max(0.0f, cx - m.left);
+    const float dxR = std::max(0.0f, rightX - cx);
+    const float dyT = std::max(0.0f, cy - m.top);
+    const float dyB = std::max(0.0f, botY - cy);
+
+    const float lenL = std::hypot(kRenderCamZ, dxL);
+    const float lenR = std::hypot(kRenderCamZ, dxR);
+    const float lenT = std::hypot(kRenderCamZ, dyT);
+    const float lenB = std::hypot(kRenderCamZ, dyB);
+
+    return {{
+        // Left frustum wall: projected sx >= m.left at all heights z
+        {{ kRenderCamZ / lenL, 0.0f, -dxL / lenL },  (kRenderCamZ * m.left) / lenL },
+        // Right frustum wall: projected sx <= boundsW - m.right at all heights z
+        {{-kRenderCamZ / lenR, 0.0f, -dxR / lenR }, -(kRenderCamZ * rightX) / lenR },
+        // Top frustum wall: projected sy >= m.top (clears top HUD bar)
+        {{ 0.0f,  kRenderCamZ / lenT, -dyT / lenT },  (kRenderCamZ * m.top) / lenT },
+        // Bottom frustum wall: projected sy <= boundsH - m.bottom (clears bottom HUD buttons)
+        {{ 0.0f, -kRenderCamZ / lenB, -dyB / lenB }, -(kRenderCamZ * botY) / lenB }
+    }};
+}
+
+void clampPositionToFrustum(Vec3& pos, float padRadius, float boundsW, float boundsH) noexcept {
+    const auto m = computeSafeMargins(boundsW, boundsH);
+    const float cx = boundsW * 0.5f;
+    const float cy = boundsH * 0.5f;
+    const float zScale = std::clamp((kRenderCamZ - std::clamp(pos.z, 0.0f, kRenderCamZ * 0.8f)) / kRenderCamZ, 0.25f, 1.0f);
+    const float minX = cx - std::max(0.0f, (cx - m.left) * zScale - padRadius);
+    const float maxX = cx + std::max(0.0f, (boundsW - m.right - cx) * zScale - padRadius);
+    const float minY = cy - std::max(0.0f, (cy - m.top) * zScale - padRadius);
+    const float maxY = cy + std::max(0.0f, (boundsH - m.bottom - cy) * zScale - padRadius);
+    pos.x = std::clamp(pos.x, minX, maxX);
+    pos.y = std::clamp(pos.y, minY, maxY);
+}
+
+} // namespace
+
 Vec3 cross(const Vec3& a, const Vec3& b) noexcept {
     return {
         a.y * b.z - a.z * b.y,
@@ -54,6 +123,9 @@ DicePhysicsWorld::DicePhysicsWorld() = default;
 void DicePhysicsWorld::setBounds(float width, float height) noexcept {
     boundsW_ = std::max(320.0f, width);
     boundsH_ = std::max(240.0f, height);
+    for (auto& d : dice_) {
+        clampPositionToFrustum(d.pos, d.halfExtent * 1.15f, boundsW_, boundsH_);
+    }
 }
 
 int DicePhysicsWorld::spawnDie(float x, float y, float z, const DieStyle& style, float halfExtent) {
@@ -189,12 +261,14 @@ void DicePhysicsWorld::grabDie(int index, uint32_t pointerId, float x, float y) 
     d.sleepTimer = 0.0f;
     d.ownerPointer = pointerId;
     d.grabTarget = {x, y, std::max(d.halfExtent * 4.0f, 58.0f)};
+    clampPositionToFrustum(d.grabTarget, d.halfExtent * 1.15f, boundsW_, boundsH_);
 }
 
 void DicePhysicsWorld::moveGrabbedDie(uint32_t pointerId, float x, float y) {
     for (auto& d : dice_) {
         if (d.grabbed && d.ownerPointer == pointerId) {
             d.grabTarget = {x, y, std::max(d.halfExtent * 4.0f, 58.0f)};
+            clampPositionToFrustum(d.grabTarget, d.halfExtent * 1.15f, boundsW_, boundsH_);
         }
     }
 }
@@ -245,8 +319,8 @@ void DicePhysicsWorld::step(float dt) {
 void DicePhysicsWorld::substep(float dt) {
     constexpr float kGravityMag = 2350.0f; // Crisp tabletop scale (~14-26px halfExtent ≈ 1cm, 9.81 m/s^2)
     constexpr float kAccelPxPerMps2 = 240.0f; // 2350 / 9.81 ≈ 239.5 px/s^2 per m/s^2
-    constexpr float kWallPad = 12.0f;
     constexpr float kCeilingZ = 340.0f;
+    const auto frustumWalls = computeFrustumWalls(boundsW_, boundsH_);
 
     const Vec3 effGravity = motionEnabled_
         ? Vec3{gravityDir_.x * kGravityMag, gravityDir_.y * kGravityMag, gravityDir_.z * kGravityMag}
@@ -300,13 +374,12 @@ void DicePhysicsWorld::substep(float dt) {
         Quat dq = mul(spin, d.rot);
         d.rot = normalize({d.rot.w + dq.w, d.rot.x + dq.x, d.rot.y + dq.y, d.rot.z + dq.z});
 
-        // Floor (z = 0), virtual dice-tray ceiling, and 4 screen-edge boundary walls
+        // Floor (z = 0), virtual dice-tray ceiling, and 4 perspective-frustum screen-margin walls
         resolvePlaneContact(d, {0.0f, 0.0f, 1.0f}, 0.0f, floorRestitution_, floorFriction_);
         resolvePlaneContact(d, {0.0f, 0.0f, -1.0f}, -kCeilingZ, 0.45f, 0.25f);
-        resolvePlaneContact(d, {1.0f, 0.0f, 0.0f}, kWallPad, 0.55f, 0.30f);
-        resolvePlaneContact(d, {-1.0f, 0.0f, 0.0f}, -(boundsW_ - kWallPad), 0.55f, 0.30f);
-        resolvePlaneContact(d, {0.0f, 1.0f, 0.0f}, kWallPad, 0.55f, 0.30f);
-        resolvePlaneContact(d, {0.0f, -1.0f, 0.0f}, -(boundsH_ - kWallPad), 0.55f, 0.30f);
+        for (const auto& wall : frustumWalls) {
+            resolvePlaneContact(d, wall.normal, wall.planeDist, 0.55f, 0.30f);
+        }
     }
 
     // Decay transient shake acceleration smoothly between sensor events
@@ -318,6 +391,15 @@ void DicePhysicsWorld::substep(float dt) {
     for (size_t i = 0; i < dice_.size(); ++i) {
         for (size_t j = i + 1; j < dice_.size(); ++j) {
             resolveDieToDie(dice_[i], dice_[j]);
+        }
+    }
+
+    // Re-clamp against floor and frustum walls so die-to-die separation cannot push a die off-screen
+    for (auto& d : dice_) {
+        if (d.grabbed || d.sleeping) continue;
+        resolvePlaneContact(d, {0.0f, 0.0f, 1.0f}, 0.0f, 0.0f, floorFriction_);
+        for (const auto& wall : frustumWalls) {
+            resolvePlaneContact(d, wall.normal, wall.planeDist, 0.0f, 0.30f);
         }
     }
 

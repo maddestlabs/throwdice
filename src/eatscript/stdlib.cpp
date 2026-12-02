@@ -1,6 +1,5 @@
 #include "eatsbits/eatscript/stdlib.hpp"
 #include "eatsbits/eatscript/evaluator.hpp"
-#include "eatsbits/abi/host_registry.hpp"
 #include <iostream>
 #include <sstream>
 #include <fstream>
@@ -13,7 +12,7 @@
 
 namespace eatsbits::eatscript {
 
-void registerStandardLibrary(Evaluator& evaluator, abi::HostRegistry* hostRegistry) {
+void registerStandardLibrary(Evaluator& evaluator) {
     // ==========================================
     // 1. Console I/O
     // ==========================================
@@ -377,32 +376,6 @@ void registerStandardLibrary(Evaluator& evaluator, abi::HostRegistry* hostRegist
         }
         return Value(files);
     });
-
-    // If a HostRegistry is passed, bind its functions as well
-    if (hostRegistry) {
-        hostRegistry->bindToEvaluator(evaluator);
-    }
-}
-
-void registerHostStdlib(abi::HostRegistry& hostRegistry) {
-    // Register standard math functions in the C-ABI host registry
-    hostRegistry.registerHostFunction("math_clamp", EATS_ABI_TYPE_F64,
-        {EATS_ABI_TYPE_F64, EATS_ABI_TYPE_F64, EATS_ABI_TYPE_F64},
-        [](const std::vector<EatsAbiValue>& args) -> EatsAbiValue {
-            double v = args.size() > 0 ? args[0].as.f64 : 0.0;
-            double lo = args.size() > 1 ? args[1].as.f64 : 0.0;
-            double hi = args.size() > 2 ? args[2].as.f64 : 0.0;
-            return eats_abi_value_f64(std::clamp(v, lo, hi));
-        }, "Clamps value between low and high limits");
-
-    hostRegistry.registerHostFunction("math_lerp", EATS_ABI_TYPE_F64,
-        {EATS_ABI_TYPE_F64, EATS_ABI_TYPE_F64, EATS_ABI_TYPE_F64},
-        [](const std::vector<EatsAbiValue>& args) -> EatsAbiValue {
-            double a = args.size() > 0 ? args[0].as.f64 : 0.0;
-            double b = args.size() > 1 ? args[1].as.f64 : 0.0;
-            double t = args.size() > 2 ? args[2].as.f64 : 0.0;
-            return eats_abi_value_f64(a + (b - a) * t);
-        }, "Linearly interpolates between a and b by factor t");
 }
 
 } // namespace eatsbits::eatscript
