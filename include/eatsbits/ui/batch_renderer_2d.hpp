@@ -22,7 +22,7 @@ struct alignas(16) Vertex2D {
     float u{0.0f};
     float v{0.0f};
     uint32_t color{0xFFFFFFFF}; // RGBA8 packed
-    uint32_t mode{0};          // 0 = solid/gradient color, 1 = font atlas texture, 2 = analytical, 3 = rgba texture, 4 = monospace font atlas, 5 = opaque mesh, 6 = bg texture
+    uint32_t mode{0};          // 0 = solid/gradient color, 1 = font atlas texture, 2 = analytical, 3 = rgba texture, 5 = opaque mesh, 6 = bg texture
     float pad[2]{0.0f, 0.0f};  // 16-byte aligned auxiliary parameters (scratch distortion / SDF bounds)
     float localUV[2]{0.0f, 0.0f}; // [0, 1] normalized element-relative coordinate for GPU fragment lighting & bevels
 };
@@ -32,7 +32,6 @@ namespace VertexMode {
     inline constexpr uint32_t FontAtlas = 1;
     inline constexpr uint32_t AnalyticalSdf = 2;
     inline constexpr uint32_t RgbaTexture = 3;
-    inline constexpr uint32_t MonospaceAtlas = 4;
     inline constexpr uint32_t OpaqueMeshNoAA = 5;
     inline constexpr uint32_t BgTexture = 6;
 }
@@ -161,6 +160,10 @@ public:
     virtual void setInternalMaxResolution(uint32_t /*maxW*/, uint32_t /*maxH*/) {}
     virtual void setPixelArtMode(bool /*enabled*/) {}
     virtual bool isLowCapabilityHardware() const { return false; }
+    virtual void getActiveTargetScale(float& outScaleX, float& outScaleY) const {
+        outScaleX = 1.0f;
+        outScaleY = 1.0f;
+    }
 };
 
 class BatchRenderer2D;
@@ -439,6 +442,7 @@ public:
     }
     [[nodiscard]] float getRenderScaleX() const noexcept { return renderScaleX_; }
     [[nodiscard]] float getRenderScaleY() const noexcept { return renderScaleY_; }
+    void getActivePixelScale(float& outScaleX, float& outScaleY) const noexcept;
     [[nodiscard]] float getCurrentWidth() const noexcept { return currentWidth_; }
     [[nodiscard]] float getCurrentHeight() const noexcept { return currentHeight_; }
 
@@ -541,40 +545,12 @@ public:
 
     // --- Font & Texture Atlas ---
     void updateFontAtlas(int x, int y, int w, int h, const unsigned char* data, int atlasW, int atlasH);
+    void drawFontQuad(float x, float y, float w, float h,
+                      float u0, float v0, float u1, float v1,
+                      float r, float g, float b, float a);
     void drawTexturedTriangles(const float* verts, const float* tcoords, const unsigned int* colors, int nverts);
     [[nodiscard]] uint32_t getFontAtlasVersion() const noexcept { return fontAtlasVersion_; }
     void setFontAtlasVersion(uint32_t v) noexcept { fontAtlasVersion_ = v; }
-
-    // --- Monospace Text & High-Throughput Terminal Glyph Pipeline ---
-    void initDefaultMonospaceAtlas();
-    [[nodiscard]] bool isMonospaceAtlasReady() const noexcept { return monospaceAtlasReady_; }
-    void setMonospaceAtlasReady(bool ready) noexcept { monospaceAtlasReady_ = ready; }
-
-    void drawMonospaceCell(float x, float y, float w, float h,
-                           char32_t codepoint,
-                           uint32_t fgColor,
-                           uint32_t bgColor = 0,
-                           uint8_t attrs = 0,
-                           float subpixelOffsetX = 0.0f,
-                           float subpixelOffsetY = 0.0f);
-
-    void drawMonospaceText(float x, float y, float charW, float charH,
-                           std::string_view text,
-                           uint32_t fgColor,
-                           uint32_t bgColor = 0,
-                           uint8_t attrs = 0,
-                           float subpixelOffsetX = 0.0f,
-                           float subpixelOffsetY = 0.0f);
-
-    [[nodiscard]] static bool isBoxDrawingOrBlock(char32_t cp) noexcept;
-
-    void drawTerminalGrid(float startX, float startY, float cellW, float cellH,
-                          const void* cells, int cols, int rows,
-                          float subpixelOffsetX = 0.0f, float subpixelOffsetY = 0.0f);
-
-    using MonospaceGlyphHook = std::function<bool(float x, float y, float w, float h, char32_t codepoint, uint32_t fgColor)>;
-    void setMonospaceGlyphHook(MonospaceGlyphHook hook) noexcept { monospaceGlyphHook_ = std::move(hook); }
-    [[nodiscard]] const MonospaceGlyphHook& getMonospaceGlyphHook() const noexcept { return monospaceGlyphHook_; }
 
     [[nodiscard]] size_t getVertexCount() const noexcept { return vertices_.size(); }
     [[nodiscard]] const std::vector<Vertex2D>& getVertices() const noexcept { return vertices_; }
@@ -648,7 +624,6 @@ private:
     int antiAliasingMode_{2};
     BlendMode blendMode_{BlendMode::Normal};
     bool inFrame_{false};
-    bool monospaceAtlasReady_{false};
     bool sceneLightingActive_{false};
     size_t sceneLitStartIdx_{0};
     float tableLacquer_{0.0f};
@@ -712,7 +687,6 @@ private:
     float cameraViewCenterY_{0.0f};
 
     std::vector<Rect2D> scissorStack_{};
-    MonospaceGlyphHook monospaceGlyphHook_{nullptr};
 
     // Static Chrome Caching State
     bool chromeCacheEnabled_{true};

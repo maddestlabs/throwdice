@@ -1,0 +1,597 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
+    <meta name="mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+    <meta name="theme-color" content="#0b1812" />
+    <link rel="icon" type="image/svg+xml" href="icon.svg" />
+    <link rel="icon" type="image/png" sizes="192x192" href="icon-192.png" />
+    <link rel="apple-touch-icon" sizes="192x192" href="icon-192.png" />
+    <link rel="manifest" href="manifest.json" />
+    <title>ThrowDice (WebGL2)</title>
+    <style>
+        :root {
+            --sat: env(safe-area-inset-top, 0px);
+            --sab: env(safe-area-inset-bottom, 0px);
+            --sal: env(safe-area-inset-left, 0px);
+            --sar: env(safe-area-inset-right, 0px);
+        }
+        * {
+            box-sizing: border-box;
+            -webkit-tap-highlight-color: transparent;
+            user-select: none;
+            -webkit-user-select: none;
+        }
+        html {
+            margin: 0;
+            padding: 0;
+            width: 100%;
+            height: 100vh;
+            overflow: hidden;
+            background: #0b1812;
+        }
+        body {
+            position: fixed;
+            inset: 0;
+            margin: 0;
+            padding: 0;
+            overflow: hidden;
+            background: #0b1812;
+            font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+            color: #eef5f0;
+            overscroll-behavior: none;
+        }
+        #canvas-container {
+            position: fixed;
+            inset: 0;
+            overflow: hidden;
+        }
+        #canvas {
+            position: fixed;
+            top: 50%;
+            left: 50%;
+            transform: translate(-50%, -50%);
+            display: block;
+            width: 100%;
+            height: 100%;
+            touch-action: none;
+            outline: none;
+        }
+        #motion-overlay {
+            position: fixed;
+            inset: 0;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            background: rgba(6, 14, 10, 0.72);
+            backdrop-filter: blur(8px);
+            -webkit-backdrop-filter: blur(8px);
+            z-index: 20;
+            transition: opacity 0.2s ease;
+        }
+        #motion-overlay.hidden {
+            opacity: 0;
+            pointer-events: none;
+        }
+        .card {
+            width: min(340px, 88vw);
+            padding: 24px 22px;
+            border-radius: 18px;
+            background: rgba(14, 28, 21, 0.92);
+            border: 1px solid rgba(170, 220, 190, 0.22);
+            box-shadow: 0 20px 50px rgba(0, 0, 0, 0.55);
+            text-align: center;
+        }
+        .card h1 {
+            margin: 0 0 8px;
+            font-size: 22px;
+            letter-spacing: 0.04em;
+        }
+        .card p {
+            margin: 0 0 18px;
+            font-size: 14px;
+            line-height: 1.45;
+            color: #b7cfc0;
+        }
+        .btn-primary {
+            width: 100%;
+            padding: 13px 16px;
+            border: 1px solid rgba(110, 235, 178, 0.5);
+            border-radius: 12px;
+            background: linear-gradient(180deg, #1f6b4b, #154c35);
+            color: #f3fff8;
+            font-size: 15px;
+            font-weight: 600;
+            cursor: pointer;
+            margin-bottom: 10px;
+        }
+        .btn-secondary {
+            width: 100%;
+            padding: 10px 14px;
+            border: 1px solid rgba(190, 215, 200, 0.2);
+            border-radius: 10px;
+            background: transparent;
+            color: #b7cfc0;
+            font-size: 13px;
+            cursor: pointer;
+        }
+        #status-toast {
+            position: fixed;
+            top: calc(env(safe-area-inset-top, 0px) + 54px);
+            left: 50%;
+            transform: translateX(-50%);
+            padding: 6px 14px;
+            border-radius: 999px;
+            background: rgba(10, 22, 16, 0.84);
+            border: 1px solid rgba(150, 220, 180, 0.25);
+            font-size: 12px;
+            color: #c9ead7;
+            z-index: 15;
+            opacity: 0;
+            pointer-events: none;
+            transition: opacity 0.25s ease;
+            white-space: nowrap;
+        }
+        #status-toast.show {
+            opacity: 1;
+        }
+        #error-overlay {
+            position: fixed;
+            inset: 0;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            background: rgba(6, 14, 10, 0.88);
+            backdrop-filter: blur(8px);
+            -webkit-backdrop-filter: blur(8px);
+            z-index: 30;
+            padding: 20px;
+        }
+        #error-overlay.hidden {
+            display: none;
+        }
+        #error-detail {
+            font-size: 12px;
+            color: #f3b4b4;
+            word-break: break-word;
+        }
+    </style>
+</head>
+<body>
+    <div id="canvas-container">
+        <canvas id="canvas" oncontextmenu="event.preventDefault()" tabindex="-1"></canvas>
+    </div>
+
+    <div id="motion-overlay" class="hidden">
+        <div class="card">
+            <h1>ThrowDice</h1>
+            <p>Tilt and shake your phone to roll the dice, or drag and flick them directly on the table.</p>
+            <button id="btn-enable-motion" class="btn-primary">Enable Motion &amp; Audio</button>
+            <button id="btn-touch-only" class="btn-secondary">Touch Only (No Motion)</button>
+        </div>
+    </div>
+
+    <div id="error-overlay" class="hidden">
+        <div class="card">
+            <h1>WebGL2 Unavailable</h1>
+            <p>ThrowDice requires a WebGL2-capable browser to render on the web.</p>
+            <p id="error-detail"></p>
+        </div>
+    </div>
+
+    <div id="status-toast"></div>
+
+    <script>
+        (function () {
+            const canvasContainer = document.getElementById('canvas-container');
+            const canvas = document.getElementById('canvas');
+            const overlay = document.getElementById('motion-overlay');
+            const errorOverlay = document.getElementById('error-overlay');
+            const errorDetail = document.getElementById('error-detail');
+            const btnEnable = document.getElementById('btn-enable-motion');
+            const btnTouchOnly = document.getElementById('btn-touch-only');
+            const toast = document.getElementById('status-toast');
+
+            let wasmReady = false;
+            let motionActive = false;
+            let motionListenerAttached = false;
+            let toastTimer = null;
+
+            function showErrorOverlay(msg) {
+                if (errorDetail) errorDetail.textContent = msg || '';
+                if (errorOverlay) errorOverlay.classList.remove('hidden');
+            }
+
+            const isAppleMobile = /iPad|iPhone|iPod/.test(navigator.userAgent) ||
+                (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+            const isMobileDevice = isAppleMobile ||
+                /Android|webOS|iPhone|iPod|BlackBerry|IEMobile|Opera Mini/i.test(navigator.userAgent);
+            const isPhoneSized = Math.min(window.screen.width || window.innerWidth,
+                window.screen.height || window.innerHeight) <= 560;
+            const shouldLockPortrait = isMobileDevice && isPhoneSized;
+            const needsIOSPermission = typeof DeviceMotionEvent !== 'undefined' &&
+                typeof DeviceMotionEvent.requestPermission === 'function';
+
+            let virtualRotateDeg = 0;
+            let lastSentResizeKey = '';
+            let lastSentSafeAreaKey = '';
+
+            function readSafeAreaInsets() {
+                if (typeof getComputedStyle === 'undefined' || typeof document === 'undefined') {
+                    return [0, 0, 0, 0];
+                }
+                const cs = getComputedStyle(document.documentElement);
+                const sat = parseFloat(cs.getPropertyValue('--sat')) || 0;
+                const sar = parseFloat(cs.getPropertyValue('--sar')) || 0;
+                const sab = parseFloat(cs.getPropertyValue('--sab')) || 0;
+                const sal = parseFloat(cs.getPropertyValue('--sal')) || 0;
+                if (virtualRotateDeg === -90) {
+                    return [sal, sat, sar, sab];
+                }
+                if (virtualRotateDeg === 90) {
+                    return [sar, sab, sal, sat];
+                }
+                return [sat, sar, sab, sal];
+            }
+
+            function tryLockNativeOrientation() {
+                if (!shouldLockPortrait) return;
+                try {
+                    if (screen.orientation && typeof screen.orientation.lock === 'function') {
+                        const p = screen.orientation.lock('portrait');
+                        if (p && typeof p.catch === 'function') p.catch(() => {});
+                    }
+                } catch (_) {}
+            }
+
+            function showToast(msg) {
+                toast.textContent = msg;
+                toast.classList.add('show');
+                clearTimeout(toastTimer);
+                toastTimer = setTimeout(() => toast.classList.remove('show'), 2400);
+            }
+
+            function getScreenAngle() {
+                if (screen.orientation && typeof screen.orientation.angle === 'number') {
+                    return screen.orientation.angle;
+                }
+                if (typeof window.orientation === 'number') {
+                    return window.orientation;
+                }
+                return 0;
+            }
+
+            function remapToTabletop(dx, dy, dz) {
+                if (virtualRotateDeg !== 0) {
+                    return [dx, -dy, dz];
+                }
+                const angle = ((getScreenAngle() % 360) + 360) % 360;
+                if (angle === 90) {
+                    return [-dy, -dx, dz];
+                } else if (angle === 270) {
+                    return [dy, dx, dz];
+                } else if (angle === 180) {
+                    return [-dx, dy, dz];
+                }
+                return [dx, -dy, dz];
+            }
+
+            function onDeviceMotion(ev) {
+                if (!wasmReady || !motionActive || !Module._throwdice_set_accelerometer) return;
+
+                const ag = ev.accelerationIncludingGravity;
+                const la = ev.acceleration;
+
+                let gx = 0, gy = 0, gz = -9.81;
+                if (ag && ag.x != null && ag.y != null && ag.z != null) {
+                    const sign = isAppleMobile ? 1.0 : -1.0;
+                    const mappedG = remapToTabletop(ag.x * sign, ag.y * sign, ag.z * sign);
+                    gx = mappedG[0];
+                    gy = mappedG[1];
+                    gz = mappedG[2];
+                }
+
+                let ax = 0, ay = 0, az = 0;
+                if (la && la.x != null && la.y != null && la.z != null) {
+                    const sign = isAppleMobile ? 1.0 : -1.0;
+                    const mappedA = remapToTabletop(la.x * sign, la.y * sign, la.z * sign);
+                    ax = mappedA[0];
+                    ay = mappedA[1];
+                    az = mappedA[2];
+                }
+
+                Module._throwdice_set_accelerometer(gx, gy, gz, ax, ay, az);
+            }
+
+            function attachMotionListener() {
+                if (!motionListenerAttached) {
+                    window.addEventListener('devicemotion', onDeviceMotion, { passive: true });
+                    motionListenerAttached = true;
+                }
+                motionActive = true;
+                if (wasmReady && Module._throwdice_set_motion_enabled) {
+                    Module._throwdice_set_motion_enabled(1);
+                }
+            }
+
+            async function requestMotionAccess() {
+                if (!window.isSecureContext && location.hostname !== 'localhost') {
+                    showToast('HTTPS required for accelerometer on mobile');
+                    return false;
+                }
+                if (needsIOSPermission) {
+                    try {
+                        const res = await DeviceMotionEvent.requestPermission();
+                        if (res === 'granted') {
+                            attachMotionListener();
+                            showToast('Motion enabled — tilt or shake to roll');
+                            return true;
+                        }
+                        showToast('Motion permission denied');
+                        return false;
+                    } catch (err) {
+                        console.warn('[ThrowDice] DeviceMotion permission error:', err);
+                        showToast('Tap Enable Motion to grant sensor access');
+                        return false;
+                    }
+                } else if (typeof DeviceMotionEvent !== 'undefined') {
+                    attachMotionListener();
+                    showToast('Motion enabled — tilt or shake to roll');
+                    return true;
+                }
+                return false;
+            }
+
+            window.ThrowDiceMotion = {
+                onCppMotionToggled: function (enabled) {
+                    if (enabled) {
+                        if (!motionListenerAttached && needsIOSPermission) {
+                            overlay.classList.remove('hidden');
+                        } else {
+                            attachMotionListener();
+                            showToast('Motion ON');
+                        }
+                    } else {
+                        motionActive = false;
+                        showToast('Motion OFF');
+                    }
+                }
+            };
+
+            const STORAGE_KEY = 'throwdice.config.v1';
+            let lastSyncedQuery = '';
+
+            function buildShareUrl(queryStr) {
+                try {
+                    const url = new URL(window.location.href);
+                    const configKeys = ['table', 'theme', 'surface', 't', 'variant', 'option', 'finish', 'v', 'dice', 'pool', 'd'];
+                    for (const k of configKeys) url.searchParams.delete(k);
+                    if (queryStr) {
+                        const pairs = queryStr.split('&');
+                        for (const p of pairs) {
+                            const eq = p.indexOf('=');
+                            if (eq > 0) {
+                                url.searchParams.set(decodeURIComponent(p.slice(0, eq)), decodeURIComponent(p.slice(eq + 1)));
+                            }
+                        }
+                    }
+                    return url.toString().replace(/%2C/gi, ',');
+                } catch (_) {
+                    return window.location.href;
+                }
+            }
+
+            window.ThrowDiceStorage = {
+                loadSaved: function () {
+                    try {
+                        return window.localStorage.getItem(STORAGE_KEY) || '';
+                    } catch (_) {
+                        return '';
+                    }
+                },
+                loadUrlQuery: function () {
+                    try {
+                        if (window.location.search && window.location.search.length > 1) {
+                            return window.location.search;
+                        }
+                        if (window.location.hash && window.location.hash.indexOf('=') !== -1) {
+                            return window.location.hash;
+                        }
+                    } catch (_) {}
+                    return '';
+                },
+                save: function (iniText, queryStr) {
+                    try {
+                        if (typeof iniText === 'string' && iniText.length > 0) {
+                            window.localStorage.setItem(STORAGE_KEY, iniText);
+                        }
+                    } catch (_) {}
+                    if (typeof queryStr === 'string' && queryStr !== lastSyncedQuery) {
+                        lastSyncedQuery = queryStr;
+                        try {
+                            if (window.history && typeof window.history.replaceState === 'function') {
+                                window.history.replaceState(null, '', buildShareUrl(queryStr));
+                            }
+                        } catch (_) {}
+                    }
+                },
+                getShareUrl: function () {
+                    return buildShareUrl(lastSyncedQuery);
+                },
+                copyShareUrl: async function () {
+                    const url = buildShareUrl(lastSyncedQuery);
+                    try {
+                        if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+                            await navigator.clipboard.writeText(url);
+                            showToast('Share link copied');
+                            return true;
+                        }
+                    } catch (_) {}
+                    return false;
+                }
+            };
+
+            btnEnable.addEventListener('click', async () => {
+                overlay.classList.add('hidden');
+                tryLockNativeOrientation();
+                const ok = await requestMotionAccess();
+                if (!ok && wasmReady && Module._throwdice_set_motion_enabled) {
+                    motionActive = false;
+                    Module._throwdice_set_motion_enabled(0);
+                }
+            });
+
+            btnTouchOnly.addEventListener('click', () => {
+                overlay.classList.add('hidden');
+                tryLockNativeOrientation();
+                motionActive = false;
+                if (wasmReady && Module._throwdice_set_motion_enabled) {
+                    Module._throwdice_set_motion_enabled(0);
+                }
+                showToast('Touch mode — tap MOTION to enable sensors');
+            });
+
+            function pointerKindCode(pointerType) {
+                if (pointerType === 'touch') return 1;
+                if (pointerType === 'pen') return 2;
+                return 0;
+            }
+
+            function forwardPointer(typeCode, ev) {
+                if (!wasmReady || !Module._throwdice_pointer_event) return;
+                const rect = canvas.getBoundingClientRect();
+                const rx = ev.clientX - rect.left;
+                const ry = ev.clientY - rect.top;
+                let x = rx;
+                let y = ry;
+                if (virtualRotateDeg === -90) {
+                    x = rect.height - ry;
+                    y = rx;
+                } else if (virtualRotateDeg === 90) {
+                    x = ry;
+                    y = rect.width - rx;
+                }
+                Module._throwdice_pointer_event(typeCode, ev.pointerId >>> 0, pointerKindCode(ev.pointerType), x, y, ev.button | 0);
+            }
+
+            canvas.addEventListener('pointerdown', (ev) => {
+                ev.preventDefault();
+                tryLockNativeOrientation();
+                try { canvas.setPointerCapture(ev.pointerId); } catch (_) {}
+                forwardPointer(0, ev);
+            }, { passive: false });
+
+            canvas.addEventListener('pointermove', (ev) => {
+                if (ev.buttons === 0 && ev.pointerType === 'mouse') return;
+                ev.preventDefault();
+                forwardPointer(1, ev);
+            }, { passive: false });
+
+            canvas.addEventListener('pointerup', (ev) => {
+                ev.preventDefault();
+                forwardPointer(2, ev);
+            }, { passive: false });
+
+            canvas.addEventListener('pointercancel', (ev) => {
+                ev.preventDefault();
+                forwardPointer(3, ev);
+            }, { passive: false });
+
+            function syncCanvasSize() {
+                const dpr = Math.min(window.devicePixelRatio || 1, 2.5);
+                const cw = (canvasContainer && canvasContainer.clientWidth > 0) ? canvasContainer.clientWidth : 0;
+                const ch = (canvasContainer && canvasContainer.clientHeight > 0) ? canvasContainer.clientHeight : 0;
+                const iw = window.innerWidth || 0;
+                const ih = window.innerHeight || 0;
+                const rawW = Math.max(1, Math.round(Math.max(cw, iw)));
+                const rawH = Math.max(1, Math.round(Math.max(ch, ih)));
+
+                let cssW = rawW;
+                let cssH = rawH;
+                if (shouldLockPortrait && rawW > rawH) {
+                    const angle = ((getScreenAngle() % 360) + 360) % 360;
+                    virtualRotateDeg = (angle === 270) ? 90 : -90;
+                    cssW = rawH;
+                    cssH = rawW;
+                    canvas.style.width = cssW + 'px';
+                    canvas.style.height = cssH + 'px';
+                    canvas.style.transform = 'translate(-50%, -50%) rotate(' + virtualRotateDeg + 'deg)';
+                } else {
+                    virtualRotateDeg = 0;
+                    canvas.style.width = cssW + 'px';
+                    canvas.style.height = cssH + 'px';
+                    canvas.style.transform = 'translate(-50%, -50%)';
+                }
+
+                const fbW = Math.max(1, Math.round(cssW * dpr));
+                const fbH = Math.max(1, Math.round(cssH * dpr));
+                if (canvas.width !== fbW || canvas.height !== fbH) {
+                    canvas.width = fbW;
+                    canvas.height = fbH;
+                }
+                if (wasmReady && Module._throwdice_set_safe_area) {
+                    const insets = readSafeAreaInsets();
+                    const safeKey = insets.map((v) => Math.round(v * 10)).join(',');
+                    if (safeKey !== lastSentSafeAreaKey) {
+                        lastSentSafeAreaKey = safeKey;
+                        Module._throwdice_set_safe_area(insets[0], insets[1], insets[2], insets[3]);
+                    }
+                }
+                if (wasmReady && Module._throwdice_resize) {
+                    const resizeKey = cssW + 'x' + cssH + '@' + fbW + 'x' + fbH;
+                    if (resizeKey !== lastSentResizeKey) {
+                        lastSentResizeKey = resizeKey;
+                        Module._throwdice_resize(cssW, cssH, fbW, fbH);
+                    }
+                }
+            }
+
+            if (typeof ResizeObserver !== 'undefined' && canvasContainer) {
+                new ResizeObserver(syncCanvasSize).observe(canvasContainer);
+            }
+            window.addEventListener('resize', syncCanvasSize);
+            if (window.visualViewport) {
+                window.visualViewport.addEventListener('resize', syncCanvasSize);
+            }
+            window.addEventListener('orientationchange', () => {
+                syncCanvasSize();
+                setTimeout(syncCanvasSize, 120);
+                setTimeout(syncCanvasSize, 350);
+            });
+            if (screen.orientation && typeof screen.orientation.addEventListener === 'function') {
+                screen.orientation.addEventListener('change', () => {
+                    syncCanvasSize();
+                    setTimeout(syncCanvasSize, 120);
+                    setTimeout(syncCanvasSize, 350);
+                });
+            }
+            syncCanvasSize();
+
+            window.Module = {
+                canvas: canvas,
+                printErr: function (text) {
+                    console.error(text);
+                    if (typeof text === 'string' &&
+                        (text.indexOf('Failed to initialize BatchRenderer2D') !== -1 ||
+                         text.indexOf('Failed to create WebGL2 context') !== -1)) {
+                        showErrorOverlay('WebGL2 context could not be initialized in this browser.');
+                    }
+                },
+                onRuntimeInitialized: function () {
+                    wasmReady = true;
+                    syncCanvasSize();
+                    if (needsIOSPermission) {
+                        overlay.classList.remove('hidden');
+                    } else if (typeof DeviceMotionEvent !== 'undefined' && 'ontouchstart' in window) {
+                        attachMotionListener();
+                    }
+                }
+            };
+        })();
+    </script>
+    {{{ SCRIPT }}}
+</body>
+</html>

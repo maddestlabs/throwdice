@@ -1,6 +1,7 @@
 # Build and temporary output directories
 build/
 build-web/
+build-webgl/
 bin/
 out/
 _site/

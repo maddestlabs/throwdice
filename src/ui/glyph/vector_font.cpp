@@ -1,599 +1,48 @@
 #include "eatsbits/ui/glyph/vector_font.hpp"
+#include "eatsbits/ui/glyph/terminus_aa_font.hpp"
 #include <algorithm>
 #include <cmath>
+#include <vector>
 
 namespace eatsbits::ui::glyph {
 
 namespace {
 
-struct GlyphContext {
-    BatchRenderer2D& r;
-    float ox, oy;
-    float sx, sy;
-    float stemW;
-    float barH;
-    float red, green, blue, alpha;
+constexpr uint32_t kTerminusAtlasVersion = 0x54455232u; // "TER2" (8x18 + 6x12 dual-strike)
+constexpr float kFontTextureSize = 1024.0f;
 
-    inline void vStem(float x, float y0, float y1) const {
-        float px = ox + x * sx;
-        float py0 = oy + y0 * sy;
-        float py1 = oy + y1 * sy;
-        float h = std::max(1.0f, py1 - py0);
-        r.drawRect(px - stemW * 0.5f, py0, stemW, h, red, green, blue, alpha);
+void unpack4BitInto(uint8_t* dstBuf, int dstStride, int dstY,
+                    int srcW, int srcH, const uint8_t* packed4Bit) {
+    for (int row = 0; row < srcH; ++row) {
+        uint8_t* dstRow = dstBuf + static_cast<size_t>((dstY + row) * dstStride);
+        const int srcPixelBase = row * srcW;
+        for (int col = 0; col < srcW; col += 2) {
+            const uint8_t packed = packed4Bit[(srcPixelBase + col) / 2];
+            dstRow[col + 0] = static_cast<uint8_t>((packed & 0x0Fu) * 17u);
+            dstRow[col + 1] = static_cast<uint8_t>((packed >> 4) * 17u);
+        }
     }
+}
 
-    inline void hBar(float x0, float x1, float y) const {
-        float px0 = ox + x0 * sx;
-        float px1 = ox + x1 * sx;
-        float py = oy + y * sy;
-        float w = std::max(1.0f, px1 - px0);
-        r.drawRect(px0, py - barH * 0.5f, w, barH, red, green, blue, alpha);
-    }
+void ensureTerminusAtlasUploaded(BatchRenderer2D& r) {
+    if (r.getFontAtlasVersion() == kTerminusAtlasVersion) return;
 
-    inline void box(float x0, float y0, float x1, float y1) const {
-        float px0 = ox + x0 * sx;
-        float py0 = oy + y0 * sy;
-        float px1 = ox + x1 * sx;
-        float py1 = oy + y1 * sy;
-        r.drawRect(px0, py0, px1 - px0, py1 - py0, red, green, blue, alpha);
-    }
+    // WebGPU requires bytesPerRow to be a multiple of 256 for multi-row texture writes,
+    // and updateFontTexture expects (x, y) to index into both source and destination.
+    // Pack both 8x18 (rows 0..119) and 6x12 (rows 128..211) into one 256-stride upload at (0,0).
+    constexpr int kUploadStride = 256;
+    constexpr int kUploadW = (kTerminusAtlasW > kTerminusSmallAtlasW) ? kTerminusAtlasW : kTerminusSmallAtlasW;
+    constexpr int kUploadH = kTerminusSmallAtlasY + kTerminusSmallAtlasH;
+    std::vector<uint8_t> unpacked(static_cast<size_t>(kUploadStride * kUploadH), 0);
 
-    inline void diag(float x0, float y0, float x1, float y1, float width = 0.0f) const {
-        float w = (width > 0.0f) ? width : std::min(stemW, barH) * 1.10f;
-        r.drawLine(ox + x0 * sx, oy + y0 * sy, ox + x1 * sx, oy + y1 * sy, red, green, blue, alpha, w);
-    }
+    unpack4BitInto(unpacked.data(), kUploadStride, 0,
+                   kTerminusAtlasW, kTerminusAtlasH, kTerminusAtlas4Bit);
+    unpack4BitInto(unpacked.data(), kUploadStride, kTerminusSmallAtlasY,
+                   kTerminusSmallAtlasW, kTerminusSmallAtlasH, kTerminusSmallAtlas4Bit);
 
-    inline void chamferLoop(float x0, float y0, float x1, float y1, float c) const {
-        hBar(x0 + c, x1 - c, y0);
-        hBar(x0 + c, x1 - c, y1);
-        vStem(x0, y0 + c, y1 - c);
-        vStem(x1, y0 + c, y1 - c);
-        diag(x0, y0 + c, x0 + c, y0);
-        diag(x1 - c, y0, x1, y0 + c);
-        diag(x1, y1 - c, x1 - c, y1);
-        diag(x0 + c, y1, x0, y1 - c);
-    }
-};
-
-void renderGlyphInternal(const GlyphContext& ctx, uint32_t cp) {
-    switch (cp) {
-        // --- Numbers ---
-        case '0':
-            ctx.chamferLoop(2.0f, 2.5f, 8.0f, 13.5f, 1.8f);
-            ctx.diag(3.2f, 11.8f, 6.8f, 4.2f, ctx.barH * 0.95f);
-            break;
-        case '1':
-            ctx.diag(2.8f, 4.8f, 5.0f, 2.5f, ctx.stemW);
-            ctx.vStem(5.0f, 2.5f, 13.5f);
-            ctx.hBar(2.5f, 7.5f, 13.5f);
-            break;
-        case '2':
-            ctx.hBar(3.5f, 6.5f, 2.5f);
-            ctx.diag(2.0f, 4.0f, 3.5f, 2.5f);
-            ctx.vStem(8.0f, 4.0f, 6.5f);
-            ctx.diag(6.5f, 2.5f, 8.0f, 4.0f);
-            ctx.diag(8.0f, 6.5f, 2.0f, 13.5f, ctx.stemW * 1.05f);
-            ctx.hBar(2.0f, 8.0f, 13.5f);
-            break;
-        case '3':
-            ctx.hBar(2.0f, 8.0f, 2.5f);
-            ctx.diag(8.0f, 2.5f, 4.8f, 7.2f);
-            ctx.hBar(4.8f, 6.5f, 7.2f);
-            ctx.vStem(8.0f, 8.5f, 11.8f);
-            ctx.diag(6.5f, 7.2f, 8.0f, 8.5f);
-            ctx.diag(8.0f, 11.8f, 6.5f, 13.5f);
-            ctx.hBar(2.8f, 6.5f, 13.5f);
-            ctx.diag(2.8f, 13.5f, 2.0f, 12.0f);
-            break;
-        case '4':
-            ctx.vStem(7.0f, 2.5f, 13.5f);
-            ctx.diag(7.0f, 2.5f, 1.8f, 8.5f, ctx.stemW);
-            ctx.hBar(1.8f, 8.2f, 8.5f);
-            break;
-        case '5':
-            ctx.hBar(2.0f, 8.0f, 2.5f);
-            ctx.vStem(2.0f, 2.5f, 7.2f);
-            ctx.hBar(2.0f, 6.5f, 7.2f);
-            ctx.vStem(8.0f, 8.5f, 11.8f);
-            ctx.diag(6.5f, 7.2f, 8.0f, 8.5f);
-            ctx.diag(8.0f, 11.8f, 6.5f, 13.5f);
-            ctx.hBar(2.8f, 6.5f, 13.5f);
-            ctx.diag(2.8f, 13.5f, 2.0f, 12.0f);
-            break;
-        case '6':
-            ctx.vStem(2.0f, 4.5f, 12.0f);
-            ctx.diag(4.0f, 2.5f, 2.0f, 4.5f);
-            ctx.hBar(4.0f, 7.5f, 2.5f);
-            ctx.chamferLoop(2.0f, 7.2f, 8.0f, 13.5f, 1.6f);
-            break;
-        case '7':
-            ctx.hBar(2.0f, 8.0f, 2.5f);
-            ctx.diag(8.0f, 2.5f, 4.5f, 13.5f, ctx.stemW * 1.1f);
-            ctx.hBar(3.5f, 6.5f, 7.5f);
-            break;
-        case '8':
-            ctx.chamferLoop(2.2f, 2.5f, 7.8f, 7.8f, 1.4f);
-            ctx.chamferLoop(2.0f, 7.8f, 8.0f, 13.5f, 1.6f);
-            break;
-        case '9':
-            ctx.chamferLoop(2.0f, 2.5f, 8.0f, 8.8f, 1.6f);
-            ctx.vStem(8.0f, 4.5f, 11.5f);
-            ctx.diag(8.0f, 11.5f, 6.0f, 13.5f);
-            ctx.hBar(2.5f, 6.0f, 13.5f);
-            break;
-
-        // --- Uppercase Letters ---
-        case 'A':
-            ctx.vStem(2.0f, 5.0f, 13.5f);
-            ctx.vStem(8.0f, 5.0f, 13.5f);
-            ctx.hBar(4.0f, 6.0f, 2.5f);
-            ctx.diag(2.0f, 5.0f, 4.0f, 2.5f);
-            ctx.diag(6.0f, 2.5f, 8.0f, 5.0f);
-            ctx.hBar(2.0f, 8.0f, 8.5f);
-            break;
-        case 'B':
-            ctx.vStem(2.0f, 2.5f, 13.5f);
-            ctx.hBar(2.0f, 6.5f, 2.5f);
-            ctx.vStem(7.8f, 4.0f, 6.5f);
-            ctx.diag(6.5f, 2.5f, 7.8f, 4.0f);
-            ctx.diag(7.8f, 6.5f, 6.5f, 7.8f);
-            ctx.hBar(2.0f, 6.5f, 7.8f);
-            ctx.vStem(8.0f, 9.3f, 12.0f);
-            ctx.diag(6.5f, 7.8f, 8.0f, 9.3f);
-            ctx.diag(8.0f, 12.0f, 6.5f, 13.5f);
-            ctx.hBar(2.0f, 6.5f, 13.5f);
-            break;
-        case 'C':
-            ctx.hBar(3.8f, 8.0f, 2.5f);
-            ctx.hBar(3.8f, 8.0f, 13.5f);
-            ctx.vStem(2.0f, 4.2f, 11.8f);
-            ctx.diag(2.0f, 4.2f, 3.8f, 2.5f);
-            ctx.diag(2.0f, 11.8f, 3.8f, 13.5f);
-            break;
-        case 'D':
-            ctx.vStem(2.0f, 2.5f, 13.5f);
-            ctx.hBar(2.0f, 6.0f, 2.5f);
-            ctx.vStem(8.0f, 4.5f, 11.5f);
-            ctx.diag(6.0f, 2.5f, 8.0f, 4.5f);
-            ctx.diag(8.0f, 11.5f, 6.0f, 13.5f);
-            ctx.hBar(2.0f, 6.0f, 13.5f);
-            break;
-        case 'E':
-            ctx.vStem(2.0f, 2.5f, 13.5f);
-            ctx.hBar(2.0f, 8.0f, 2.5f);
-            ctx.hBar(2.0f, 6.8f, 8.0f);
-            ctx.hBar(2.0f, 8.0f, 13.5f);
-            break;
-        case 'F':
-            ctx.vStem(2.0f, 2.5f, 13.5f);
-            ctx.hBar(2.0f, 8.0f, 2.5f);
-            ctx.hBar(2.0f, 6.8f, 8.0f);
-            break;
-        case 'G':
-            ctx.hBar(3.8f, 8.0f, 2.5f);
-            ctx.vStem(2.0f, 4.2f, 11.8f);
-            ctx.diag(2.0f, 4.2f, 3.8f, 2.5f);
-            ctx.diag(2.0f, 11.8f, 3.8f, 13.5f);
-            ctx.hBar(3.8f, 8.0f, 13.5f);
-            ctx.vStem(8.0f, 8.5f, 13.5f);
-            ctx.hBar(5.0f, 8.0f, 8.5f);
-            break;
-        case 'H':
-            ctx.vStem(2.0f, 2.5f, 13.5f);
-            ctx.vStem(8.0f, 2.5f, 13.5f);
-            ctx.hBar(2.0f, 8.0f, 8.0f);
-            break;
-        case 'I':
-            ctx.hBar(3.0f, 7.0f, 2.5f);
-            ctx.vStem(5.0f, 2.5f, 13.5f);
-            ctx.hBar(3.0f, 7.0f, 13.5f);
-            break;
-        case 'J':
-            ctx.hBar(4.0f, 8.0f, 2.5f);
-            ctx.vStem(7.0f, 2.5f, 11.8f);
-            ctx.diag(7.0f, 11.8f, 5.2f, 13.5f);
-            ctx.hBar(3.5f, 5.2f, 13.5f);
-            ctx.diag(3.5f, 13.5f, 2.0f, 12.0f);
-            break;
-        case 'K':
-            ctx.vStem(2.0f, 2.5f, 13.5f);
-            ctx.diag(8.0f, 2.5f, 2.0f, 8.5f, ctx.stemW);
-            ctx.diag(4.5f, 6.2f, 8.0f, 13.5f, ctx.stemW * 1.05f);
-            break;
-        case 'L':
-            ctx.vStem(2.0f, 2.5f, 13.5f);
-            ctx.hBar(2.0f, 8.0f, 13.5f);
-            break;
-        case 'M':
-            ctx.vStem(2.0f, 2.5f, 13.5f);
-            ctx.vStem(8.0f, 2.5f, 13.5f);
-            ctx.diag(2.0f, 2.5f, 5.0f, 8.5f, ctx.stemW);
-            ctx.diag(5.0f, 8.5f, 8.0f, 2.5f, ctx.stemW);
-            break;
-        case 'N':
-            ctx.vStem(2.0f, 2.5f, 13.5f);
-            ctx.vStem(8.0f, 2.5f, 13.5f);
-            ctx.diag(2.0f, 2.5f, 8.0f, 13.5f, ctx.stemW * 1.15f);
-            break;
-        case 'O':
-            ctx.chamferLoop(2.0f, 2.5f, 8.0f, 13.5f, 1.8f);
-            break;
-        case 'P':
-            ctx.vStem(2.0f, 2.5f, 13.5f);
-            ctx.hBar(2.0f, 6.5f, 2.5f);
-            ctx.vStem(8.0f, 4.0f, 6.8f);
-            ctx.diag(6.5f, 2.5f, 8.0f, 4.0f);
-            ctx.diag(8.0f, 6.8f, 6.5f, 8.2f);
-            ctx.hBar(2.0f, 6.5f, 8.2f);
-            break;
-        case 'Q':
-            ctx.chamferLoop(2.0f, 2.5f, 8.0f, 13.5f, 1.8f);
-            ctx.diag(5.2f, 11.2f, 8.8f, 14.8f, ctx.stemW * 1.15f);
-            break;
-        case 'R':
-            ctx.vStem(2.0f, 2.5f, 13.5f);
-            ctx.hBar(2.0f, 6.5f, 2.5f);
-            ctx.vStem(8.0f, 4.0f, 6.8f);
-            ctx.diag(6.5f, 2.5f, 8.0f, 4.0f);
-            ctx.diag(8.0f, 6.8f, 6.5f, 8.2f);
-            ctx.hBar(2.0f, 6.5f, 8.2f);
-            ctx.diag(5.0f, 8.2f, 8.2f, 13.5f, ctx.stemW * 1.15f);
-            break;
-        case 'S':
-            ctx.hBar(3.5f, 7.5f, 2.5f);
-            ctx.vStem(2.0f, 4.0f, 6.5f);
-            ctx.diag(2.0f, 4.0f, 3.5f, 2.5f);
-            ctx.diag(2.0f, 6.5f, 8.0f, 9.5f, ctx.stemW);
-            ctx.vStem(8.0f, 9.5f, 12.0f);
-            ctx.diag(8.0f, 12.0f, 6.5f, 13.5f);
-            ctx.hBar(2.5f, 6.5f, 13.5f);
-            break;
-        case 'T':
-            ctx.hBar(1.5f, 8.5f, 2.5f);
-            ctx.vStem(5.0f, 2.5f, 13.5f);
-            break;
-        case 'U':
-            ctx.vStem(2.0f, 2.5f, 11.8f);
-            ctx.vStem(8.0f, 2.5f, 11.8f);
-            ctx.diag(2.0f, 11.8f, 3.8f, 13.5f);
-            ctx.diag(6.2f, 13.5f, 8.0f, 11.8f);
-            ctx.hBar(3.8f, 6.2f, 13.5f);
-            break;
-        case 'V':
-            ctx.diag(2.0f, 2.5f, 5.0f, 13.5f, ctx.stemW * 1.15f);
-            ctx.diag(5.0f, 13.5f, 8.0f, 2.5f, ctx.stemW * 1.15f);
-            break;
-        case 'W':
-            ctx.diag(1.8f, 2.5f, 3.4f, 13.5f, ctx.stemW);
-            ctx.diag(3.4f, 13.5f, 5.0f, 6.8f, ctx.stemW);
-            ctx.diag(5.0f, 6.8f, 6.6f, 13.5f, ctx.stemW);
-            ctx.diag(6.6f, 13.5f, 8.2f, 2.5f, ctx.stemW);
-            break;
-        case 'X':
-            ctx.diag(2.0f, 2.5f, 8.0f, 13.5f, ctx.stemW * 1.15f);
-            ctx.diag(8.0f, 2.5f, 2.0f, 13.5f, ctx.stemW * 1.15f);
-            break;
-        case 'Y':
-            ctx.diag(2.0f, 2.5f, 5.0f, 7.8f, ctx.stemW);
-            ctx.diag(8.0f, 2.5f, 5.0f, 7.8f, ctx.stemW);
-            ctx.vStem(5.0f, 7.8f, 13.5f);
-            break;
-        case 'Z':
-            ctx.hBar(2.0f, 8.0f, 2.5f);
-            ctx.diag(8.0f, 2.5f, 2.0f, 13.5f, ctx.stemW * 1.15f);
-            ctx.hBar(2.0f, 8.0f, 13.5f);
-            break;
-
-        // --- Lowercase Letters ---
-        case 'a':
-            ctx.vStem(7.8f, 5.2f, 13.5f);
-            ctx.hBar(3.5f, 6.5f, 5.2f);
-            ctx.diag(2.0f, 6.8f, 3.5f, 5.2f);
-            ctx.vStem(2.0f, 6.8f, 12.0f);
-            ctx.diag(2.0f, 12.0f, 3.5f, 13.5f);
-            ctx.hBar(3.5f, 7.8f, 13.5f);
-            ctx.hBar(2.0f, 7.8f, 9.0f);
-            break;
-        case 'b':
-            ctx.vStem(2.0f, 2.5f, 13.5f);
-            ctx.chamferLoop(2.0f, 5.5f, 8.0f, 13.5f, 1.6f);
-            break;
-        case 'c':
-            ctx.hBar(3.8f, 8.0f, 5.5f);
-            ctx.vStem(2.0f, 7.2f, 11.8f);
-            ctx.diag(2.0f, 7.2f, 3.8f, 5.5f);
-            ctx.diag(2.0f, 11.8f, 3.8f, 13.5f);
-            ctx.hBar(3.8f, 8.0f, 13.5f);
-            break;
-        case 'd':
-            ctx.vStem(8.0f, 2.5f, 13.5f);
-            ctx.chamferLoop(2.0f, 5.5f, 8.0f, 13.5f, 1.6f);
-            break;
-        case 'e':
-            ctx.hBar(2.0f, 8.0f, 9.0f);
-            ctx.vStem(8.0f, 6.8f, 9.0f);
-            ctx.diag(6.5f, 5.5f, 8.0f, 6.8f);
-            ctx.hBar(3.5f, 6.5f, 5.5f);
-            ctx.diag(2.0f, 7.0f, 3.5f, 5.5f);
-            ctx.vStem(2.0f, 7.0f, 12.0f);
-            ctx.diag(2.0f, 12.0f, 3.5f, 13.5f);
-            ctx.hBar(3.5f, 8.0f, 13.5f);
-            break;
-        case 'f':
-            ctx.hBar(2.5f, 7.0f, 6.5f);
-            ctx.vStem(4.5f, 4.0f, 13.5f);
-            ctx.diag(4.5f, 4.0f, 6.0f, 2.5f);
-            ctx.hBar(6.0f, 7.5f, 2.5f);
-            break;
-        case 'g':
-            ctx.chamferLoop(2.0f, 5.5f, 8.0f, 11.2f, 1.5f);
-            ctx.vStem(8.0f, 11.2f, 14.8f);
-            ctx.diag(8.0f, 14.8f, 6.5f, 16.0f);
-            ctx.hBar(2.8f, 6.5f, 16.0f);
-            break;
-        case 'h':
-            ctx.vStem(2.0f, 2.5f, 13.5f);
-            ctx.hBar(3.8f, 6.5f, 5.5f);
-            ctx.diag(2.0f, 7.2f, 3.8f, 5.5f);
-            ctx.diag(6.5f, 5.5f, 8.0f, 7.2f);
-            ctx.vStem(8.0f, 7.2f, 13.5f);
-            break;
-        case 'i':
-            ctx.box(4.2f, 2.5f, 5.8f, 3.8f); // Dot
-            ctx.vStem(5.0f, 5.5f, 13.5f);
-            break;
-        case 'j':
-            ctx.box(5.2f, 2.5f, 6.8f, 3.8f); // Dot
-            ctx.vStem(6.0f, 5.5f, 14.5f);
-            ctx.diag(6.0f, 14.5f, 4.2f, 16.0f);
-            ctx.hBar(2.5f, 4.2f, 16.0f);
-            break;
-        case 'k':
-            ctx.vStem(2.0f, 2.5f, 13.5f);
-            ctx.diag(7.5f, 5.5f, 2.0f, 10.0f, ctx.stemW);
-            ctx.diag(4.0f, 8.5f, 7.8f, 13.5f, ctx.stemW);
-            break;
-        case 'l':
-            ctx.vStem(4.5f, 2.5f, 12.0f);
-            ctx.diag(4.5f, 12.0f, 6.0f, 13.5f);
-            ctx.hBar(6.0f, 7.2f, 13.5f);
-            break;
-        case 'm':
-            ctx.vStem(1.8f, 5.5f, 13.5f);
-            ctx.hBar(1.8f, 4.5f, 5.5f);
-            ctx.vStem(5.0f, 6.5f, 13.5f);
-            ctx.hBar(5.0f, 7.8f, 5.5f);
-            ctx.vStem(8.2f, 6.5f, 13.5f);
-            break;
-        case 'n':
-            ctx.vStem(2.0f, 5.5f, 13.5f);
-            ctx.hBar(3.5f, 6.5f, 5.5f);
-            ctx.diag(2.0f, 7.0f, 3.5f, 5.5f);
-            ctx.diag(6.5f, 5.5f, 8.0f, 7.0f);
-            ctx.vStem(8.0f, 7.0f, 13.5f);
-            break;
-        case 'o':
-            ctx.chamferLoop(2.0f, 5.5f, 8.0f, 13.5f, 1.6f);
-            break;
-        case 'p':
-            ctx.vStem(2.0f, 5.5f, 16.2f);
-            ctx.chamferLoop(2.0f, 5.5f, 8.0f, 11.5f, 1.6f);
-            break;
-        case 'q':
-            ctx.vStem(8.0f, 5.5f, 16.2f);
-            ctx.chamferLoop(2.0f, 5.5f, 8.0f, 11.5f, 1.6f);
-            break;
-        case 'r':
-            ctx.vStem(2.5f, 5.5f, 13.5f);
-            ctx.hBar(2.5f, 6.0f, 5.5f);
-            ctx.diag(6.0f, 5.5f, 7.8f, 7.0f);
-            break;
-        case 's':
-            ctx.hBar(3.5f, 7.5f, 5.5f);
-            ctx.vStem(2.0f, 6.8f, 8.5f);
-            ctx.diag(2.0f, 6.8f, 3.5f, 5.5f);
-            ctx.diag(2.0f, 8.5f, 8.0f, 10.8f, ctx.stemW * 0.95f);
-            ctx.vStem(8.0f, 10.8f, 12.2f);
-            ctx.diag(8.0f, 12.2f, 6.5f, 13.5f);
-            ctx.hBar(2.5f, 6.5f, 13.5f);
-            break;
-        case 't':
-            ctx.hBar(2.2f, 7.2f, 5.5f);
-            ctx.vStem(4.5f, 3.0f, 12.0f);
-            ctx.diag(4.5f, 12.0f, 6.0f, 13.5f);
-            ctx.hBar(6.0f, 7.2f, 13.5f);
-            break;
-        case 'u':
-            ctx.vStem(2.0f, 5.5f, 11.8f);
-            ctx.vStem(8.0f, 5.5f, 13.5f);
-            ctx.diag(2.0f, 11.8f, 3.8f, 13.5f);
-            ctx.hBar(3.8f, 8.0f, 13.5f);
-            break;
-        case 'v':
-            ctx.diag(2.0f, 5.5f, 5.0f, 13.5f, ctx.stemW * 1.1f);
-            ctx.diag(5.0f, 13.5f, 8.0f, 5.5f, ctx.stemW * 1.1f);
-            break;
-        case 'w':
-            ctx.diag(1.8f, 5.5f, 3.2f, 13.5f, ctx.stemW * 0.95f);
-            ctx.diag(3.2f, 13.5f, 5.0f, 8.2f, ctx.stemW * 0.95f);
-            ctx.diag(5.0f, 8.2f, 6.8f, 13.5f, ctx.stemW * 0.95f);
-            ctx.diag(6.8f, 13.5f, 8.2f, 5.5f, ctx.stemW * 0.95f);
-            break;
-        case 'x':
-            ctx.diag(2.0f, 5.5f, 8.0f, 13.5f, ctx.stemW * 1.05f);
-            ctx.diag(8.0f, 5.5f, 2.0f, 13.5f, ctx.stemW * 1.05f);
-            break;
-        case 'y':
-            ctx.diag(2.0f, 5.5f, 5.0f, 11.2f, ctx.stemW);
-            ctx.diag(8.0f, 5.5f, 5.0f, 11.2f, ctx.stemW);
-            ctx.vStem(5.0f, 11.2f, 14.8f);
-            ctx.diag(5.0f, 14.8f, 3.2f, 16.0f);
-            ctx.hBar(2.2f, 3.2f, 16.0f);
-            break;
-        case 'z':
-            ctx.hBar(2.0f, 8.0f, 5.5f);
-            ctx.diag(8.0f, 5.5f, 2.0f, 13.5f, ctx.stemW * 1.10f);
-            ctx.hBar(2.0f, 8.0f, 13.5f);
-            break;
-
-        // --- Punctuation & Coding Symbols ---
-        case '!':
-            ctx.vStem(5.0f, 2.5f, 9.5f);
-            ctx.box(4.2f, 12.0f, 5.8f, 13.5f);
-            break;
-        case '"':
-            ctx.vStem(3.5f, 2.5f, 6.5f);
-            ctx.vStem(6.5f, 2.5f, 6.5f);
-            break;
-        case '\'':
-            ctx.vStem(5.0f, 2.5f, 6.5f);
-            break;
-        case '#':
-            ctx.vStem(3.5f, 2.5f, 13.5f);
-            ctx.vStem(6.5f, 2.5f, 13.5f);
-            ctx.hBar(1.5f, 8.5f, 6.0f);
-            ctx.hBar(1.5f, 8.5f, 10.0f);
-            break;
-        case '$':
-            ctx.chamferLoop(2.5f, 3.8f, 7.5f, 12.2f, 1.4f);
-            ctx.hBar(2.5f, 7.5f, 8.0f);
-            ctx.vStem(5.0f, 1.5f, 14.5f);
-            break;
-        case '%':
-            ctx.diag(8.0f, 2.5f, 2.0f, 13.5f, ctx.stemW);
-            ctx.box(2.5f, 3.0f, 4.5f, 5.0f);
-            ctx.box(5.5f, 11.0f, 7.5f, 13.0f);
-            break;
-        case '&':
-            ctx.chamferLoop(3.5f, 2.5f, 6.5f, 6.5f, 1.2f);
-            ctx.chamferLoop(2.0f, 6.5f, 8.0f, 13.5f, 1.5f);
-            ctx.diag(6.5f, 9.0f, 8.5f, 13.5f, ctx.stemW);
-            break;
-        case '(':
-            ctx.diag(6.5f, 1.5f, 3.8f, 5.0f, ctx.stemW);
-            ctx.vStem(3.8f, 5.0f, 11.0f);
-            ctx.diag(3.8f, 11.0f, 6.5f, 14.5f, ctx.stemW);
-            break;
-        case ')':
-            ctx.diag(3.5f, 1.5f, 6.2f, 5.0f, ctx.stemW);
-            ctx.vStem(6.2f, 5.0f, 11.0f);
-            ctx.diag(6.2f, 11.0f, 3.5f, 14.5f, ctx.stemW);
-            break;
-        case '[':
-            ctx.hBar(3.0f, 7.0f, 1.5f);
-            ctx.vStem(3.0f, 1.5f, 14.5f);
-            ctx.hBar(3.0f, 7.0f, 14.5f);
-            break;
-        case ']':
-            ctx.hBar(3.0f, 7.0f, 1.5f);
-            ctx.vStem(7.0f, 1.5f, 14.5f);
-            ctx.hBar(3.0f, 7.0f, 14.5f);
-            break;
-        case '{':
-            ctx.hBar(4.8f, 7.0f, 1.5f);
-            ctx.vStem(4.8f, 1.5f, 6.5f);
-            ctx.diag(4.8f, 6.5f, 2.5f, 8.0f, ctx.stemW);
-            ctx.diag(2.5f, 8.0f, 4.8f, 9.5f, ctx.stemW);
-            ctx.vStem(4.8f, 9.5f, 14.5f);
-            ctx.hBar(4.8f, 7.0f, 14.5f);
-            break;
-        case '}':
-            ctx.hBar(3.0f, 5.2f, 1.5f);
-            ctx.vStem(5.2f, 1.5f, 6.5f);
-            ctx.diag(5.2f, 6.5f, 7.5f, 8.0f, ctx.stemW);
-            ctx.diag(7.5f, 8.0f, 5.2f, 9.5f, ctx.stemW);
-            ctx.vStem(5.2f, 9.5f, 14.5f);
-            ctx.hBar(3.0f, 5.2f, 14.5f);
-            break;
-        case '*':
-            ctx.vStem(5.0f, 4.5f, 11.5f);
-            ctx.diag(2.2f, 5.5f, 7.8f, 10.5f, ctx.barH);
-            ctx.diag(7.8f, 5.5f, 2.2f, 10.5f, ctx.barH);
-            break;
-        case '+':
-            ctx.vStem(5.0f, 4.0f, 12.0f);
-            ctx.hBar(1.5f, 8.5f, 8.0f);
-            break;
-        case '-':
-            ctx.hBar(2.0f, 8.0f, 8.0f);
-            break;
-        case '=':
-            ctx.hBar(2.0f, 8.0f, 6.2f);
-            ctx.hBar(2.0f, 8.0f, 9.8f);
-            break;
-        case '<':
-            ctx.diag(7.5f, 3.5f, 2.5f, 8.0f, ctx.stemW);
-            ctx.diag(2.5f, 8.0f, 7.5f, 12.5f, ctx.stemW);
-            break;
-        case '>':
-            ctx.diag(2.5f, 3.5f, 7.5f, 8.0f, ctx.stemW);
-            ctx.diag(7.5f, 8.0f, 2.5f, 12.5f, ctx.stemW);
-            break;
-        case ':':
-            ctx.box(4.2f, 5.0f, 5.8f, 6.5f);
-            ctx.box(4.2f, 11.0f, 5.8f, 12.5f);
-            break;
-        case ';':
-            ctx.box(4.2f, 5.0f, 5.8f, 6.5f);
-            ctx.vStem(5.0f, 11.0f, 13.0f);
-            ctx.diag(5.0f, 13.0f, 3.2f, 15.0f, ctx.stemW * 0.85f);
-            break;
-        case ',':
-            ctx.vStem(5.0f, 11.5f, 13.5f);
-            ctx.diag(5.0f, 13.5f, 3.2f, 15.5f, ctx.stemW * 0.85f);
-            break;
-        case '.':
-            ctx.box(4.2f, 12.0f, 5.8f, 13.5f);
-            break;
-        case '/':
-            ctx.diag(2.0f, 14.5f, 8.0f, 1.5f, ctx.stemW);
-            break;
-        case '\\':
-            ctx.diag(2.0f, 1.5f, 8.0f, 14.5f, ctx.stemW);
-            break;
-        case '|':
-            ctx.vStem(5.0f, 1.0f, 15.0f);
-            break;
-        case '_':
-            ctx.hBar(0.8f, 9.2f, 15.2f);
-            break;
-        case '^':
-            ctx.diag(2.2f, 6.5f, 5.0f, 2.5f, ctx.stemW);
-            ctx.diag(5.0f, 2.5f, 7.8f, 6.5f, ctx.stemW);
-            break;
-        case '~':
-            ctx.diag(1.8f, 8.0f, 3.8f, 6.2f, ctx.barH);
-            ctx.diag(3.8f, 6.2f, 6.2f, 9.8f, ctx.barH);
-            ctx.diag(6.2f, 9.8f, 8.2f, 8.0f, ctx.barH);
-            break;
-        case '?':
-            ctx.hBar(3.5f, 6.5f, 2.5f);
-            ctx.diag(2.0f, 4.0f, 3.5f, 2.5f);
-            ctx.vStem(8.0f, 4.0f, 6.2f);
-            ctx.diag(6.5f, 2.5f, 8.0f, 4.0f);
-            ctx.diag(8.0f, 6.2f, 5.0f, 8.5f, ctx.stemW);
-            ctx.vStem(5.0f, 8.5f, 10.0f);
-            ctx.box(4.2f, 12.0f, 5.8f, 13.5f);
-            break;
-        case '@':
-            ctx.chamferLoop(3.5f, 5.5f, 7.0f, 10.5f, 1.2f); // Inner 'a'
-            ctx.vStem(7.0f, 5.5f, 11.5f);
-            ctx.diag(7.0f, 11.5f, 8.5f, 11.5f);
-            ctx.vStem(8.8f, 4.0f, 11.5f);
-            ctx.diag(7.0f, 2.0f, 8.8f, 4.0f);
-            ctx.hBar(3.5f, 7.0f, 2.0f);
-            ctx.diag(1.5f, 4.5f, 3.5f, 2.0f);
-            ctx.vStem(1.5f, 4.5f, 12.0f);
-            ctx.diag(1.5f, 12.0f, 4.0f, 14.5f);
-            ctx.hBar(4.0f, 7.5f, 14.5f);
-            break;
-        case '`':
-            ctx.diag(4.0f, 2.5f, 6.0f, 4.5f, ctx.stemW);
-            break;
-
-        default:
-            break;
-    }
+    r.updateFontAtlas(0, 0, kUploadW, kUploadH,
+                      unpacked.data(), kUploadStride, kUploadH);
+    r.setFontAtlasVersion(kTerminusAtlasVersion);
 }
 
 } // anonymous namespace
@@ -601,30 +50,67 @@ void renderGlyphInternal(const GlyphContext& ctx, uint32_t cp) {
 bool renderVectorFontGlyph(BatchRenderer2D& r, uint32_t cp,
                            float x, float y, float w, float h,
                            float red, float green, float blue, float alpha) {
-    if (cp < 32 || cp > 126) return false;
+    if (cp < static_cast<uint32_t>(kTerminusFirstChar) ||
+        cp > static_cast<uint32_t>(kTerminusLastChar)) {
+        return false;
+    }
     if (cp == 32) return true; // Space
 
-    GlyphContext ctx{
-        r,
-        x, y,
-        w / 10.0f,
-        h / 16.0f,
-        std::max(1.25f, w * 0.175f), // Optical vertical stem with subpixel smooth sizing
-        std::max(1.15f, h * 0.095f), // Optical horizontal bar with subpixel smooth sizing
-        red, green, blue, alpha
-    };
+    ensureTerminusAtlasUploaded(r);
 
-    renderGlyphInternal(ctx, cp);
+    float physScaleX = 1.0f;
+    float physScaleY = 1.0f;
+    r.getActivePixelScale(physScaleX, physScaleY);
+    const float physH = h * physScaleY;
+    const bool useSmallStrike = (physH <= 9.0f);
+
+    const int idx = static_cast<int>(cp) - kTerminusFirstChar;
+    float u0, v0, u1, v1, gh;
+    if (useSmallStrike) {
+        const int col = idx % kTerminusSmallCols;
+        const int row = idx / kTerminusSmallCols;
+        const float px0 = static_cast<float>(col * kTerminusSmallCellW + kTerminusSmallPad);
+        const float py0 = static_cast<float>(kTerminusSmallAtlasY + row * kTerminusSmallCellH + kTerminusSmallPad);
+        u0 = px0 / kFontTextureSize;
+        v0 = py0 / kFontTextureSize;
+        u1 = (px0 + static_cast<float>(kTerminusSmallGlyphW)) / kFontTextureSize;
+        v1 = (py0 + static_cast<float>(kTerminusSmallGlyphH)) / kFontTextureSize;
+        // Match optical cap height (8px cap out of 12px cell -> 8/12 * 1.20 = 0.80 * h)
+        gh = h * (12.0f / 10.0f);
+    } else {
+        const int col = idx % kTerminusCols;
+        const int row = idx / kTerminusCols;
+        const float px0 = static_cast<float>(col * kTerminusCellW + kTerminusPad);
+        const float py0 = static_cast<float>(row * kTerminusCellH + kTerminusPad);
+        u0 = px0 / kFontTextureSize;
+        v0 = py0 / kFontTextureSize;
+        u1 = (px0 + static_cast<float>(kTerminusGlyphW)) / kFontTextureSize;
+        v1 = (py0 + static_cast<float>(kTerminusGlyphH)) / kFontTextureSize;
+        // Match optical cap height of the previous vector cell (h * 11/16) using Terminus 8x18 metrics
+        gh = h * (18.0f / 14.0f);
+    }
+
+    const float gw = w;
+    const float oy = y - (gh - h) * 0.5f;
+
+    // Snap glyph origin to physical render-target pixels (crucial in scaled scene modes)
+    const float snapX = (physScaleX > 0.001f) ? (std::round(x * physScaleX) / physScaleX) : std::round(x);
+    const float snapY = (physScaleY > 0.001f) ? (std::round(oy * physScaleY) / physScaleY) : std::round(oy);
+
+    r.drawFontQuad(snapX, snapY, gw, gh, u0, v0, u1, v1, red, green, blue, alpha);
     return true;
 }
 
 void drawVectorText(BatchRenderer2D& r, float x, float y, float size,
                     std::string_view text,
                     float red, float green, float blue, float alpha) {
+    if (text.empty() || alpha <= 0.0f) return;
+    ensureTerminusAtlasUploaded(r);
+
     float curX = x;
     float curY = y;
-    float cellW = size * 0.588f;
-    float cellH = size;
+    const float cellW = size * 0.588f;
+    const float cellH = size;
 
     for (char c : text) {
         if (c == '\n') {
@@ -642,7 +128,8 @@ void drawVectorText(BatchRenderer2D& r, float x, float y, float size,
             curX = x + static_cast<float>(nextCol) * cellW;
             continue;
         }
-        renderVectorFontGlyph(r, static_cast<uint32_t>(c), curX, curY, cellW, cellH, red, green, blue, alpha);
+        renderVectorFontGlyph(r, static_cast<uint32_t>(static_cast<unsigned char>(c)),
+                              curX, curY, cellW, cellH, red, green, blue, alpha);
         curX += cellW;
     }
 }

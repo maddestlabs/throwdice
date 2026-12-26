@@ -7,15 +7,14 @@
 namespace eatsbits::ui::glyph {
 
 /**
- * @brief Procedural ShareTech-style monospace vector font renderer.
- * Encodes printable ASCII characters (32..126) as 45° chamfered vector strokes
- * with zero font file or texture atlas dependencies.
+ * @brief Bundled pre-baked 4-bit anti-aliased Terminus monospace font renderer.
+ * Renders printable ASCII characters (32..126) from dual-strike (8x18 + 6x12)
+ * packed alpha atlases uploaded once into BatchRenderer2D's R8 font texture.
  *
  * Characteristics:
- * - 100% procedural vector stroke rendering via BatchRenderer2D.
- * - Ultra-low memory footprint (~1.2 KB packed coordinate data).
- * - Resolution independent: perfectly anti-aliased at 10px, 14px, 48px, or on 4K HiDPI.
- * - Single-pass GPU batching: no texture switches, no glyph atlas uploads.
+ * - Zero external font file or runtime font rasterizer dependencies.
+ * - Single textured quad (6 vertices) per glyph in BatchRenderer2D.
+ * - Physical-pixel snapping for crisp UI text across HiDPI and scaled modes.
  */
 
 /// Renders a single printable ASCII character inside a cell of size (w, h).
@@ -24,7 +23,7 @@ bool renderVectorFontGlyph(BatchRenderer2D& r, uint32_t cp,
                            float x, float y, float w, float h,
                            float red, float green, float blue, float alpha = 1.0f);
 
-/// High-level string drawing routine using the procedural vector font.
+/// High-level string drawing routine using the bundled Terminus font.
 void drawVectorText(BatchRenderer2D& r, float x, float y, float size,
                     std::string_view text,
                     float red, float green, float blue, float alpha = 1.0f);
