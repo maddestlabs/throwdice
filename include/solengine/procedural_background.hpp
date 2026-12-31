@@ -21,6 +21,8 @@ struct TableThemeDef {
     std::string name;
     float lacquer{0.0f};
     float reliefBump{2.4f};
+    float roughness{0.85f};
+    float relief{1.6f};
     std::string optionLabel;
     std::vector<ThemeOptionChoice> options;
 };
@@ -51,7 +53,13 @@ public:
 
     [[nodiscard]] float activeLacquer() const noexcept;
     [[nodiscard]] float activeReliefBump() const noexcept;
+    [[nodiscard]] float activeRoughness() const noexcept;
+    [[nodiscard]] float activeRelief() const noexcept;
     void setActiveLacquer(float lacquer, float reliefBump = 2.4f) noexcept;
+    void setActiveMaterial(float roughness, float relief = 1.6f) noexcept;
+
+    void setDeferSynchronousBake(bool defer) noexcept;
+    [[nodiscard]] bool isDeferringSynchronousBake() const noexcept;
 
     void invalidateCache() noexcept;
 

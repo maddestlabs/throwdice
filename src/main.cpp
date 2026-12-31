@@ -402,6 +402,8 @@ struct AppState {
 
     double lastTime{0.0};
     double lastImpactSoundTime{-1.0};
+    double lastResizeTime{-1.0};
+    bool resizeBakePending{false};
     bool prevSpace{false}, prevN{false}, prevC{false}, prevM{false};
     bool prevT{false}, prevO{false}, prevF11{false};
     bool prevL{false}, prevTab{false}, prevBackspace{false}, prevMinus{false};
@@ -764,8 +766,9 @@ struct AppState {
         renderer.setRenderScale(static_cast<float>(fbW) / static_cast<float>(winW),
                                 static_cast<float>(fbH) / static_cast<float>(winH));
         auto& bgSystem = solengine::ProceduralBackgroundSystem::instance();
-        bgSystem.invalidateCache();
-        renderer.invalidateBgTexture();
+        bgSystem.setDeferSynchronousBake(true);
+        lastResizeTime = glfwGetTime();
+        resizeBakePending = true;
         diceWorld.setBounds(static_cast<float>(winW), static_cast<float>(winH));
         tableLight.x = static_cast<float>(winW) * 0.5f;
         tableLight.y = static_cast<float>(winH) * 0.22f;
@@ -1417,12 +1420,16 @@ struct AppState {
 
         // Render Frame
         auto& bgSystem = solengine::ProceduralBackgroundSystem::instance();
+        if (resizeBakePending && (now - lastResizeTime) >= 0.12) {
+            resizeBakePending = false;
+            bgSystem.setDeferSynchronousBake(false);
+        }
         renderer.beginFrame(static_cast<float>(winW), static_cast<float>(winH));
         renderer.setGlobalLight(tableLight);
         renderer.setShaderTime(static_cast<float>(now));
 
         // 1. Procedural PBR Tabletop Surface
-        renderer.setTableSurfaceLighting(bgSystem.activeLacquer(), bgSystem.activeReliefBump());
+        renderer.setTableSurfaceMaterial(bgSystem.activeRoughness(), bgSystem.activeRelief());
         bgSystem.renderBackground(renderer, 0.0f, 0.0f,
                                   static_cast<float>(winW), static_cast<float>(winH),
                                   activeThemeSlug, tableLight, 2026u);

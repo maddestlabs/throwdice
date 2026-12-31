@@ -109,7 +109,15 @@ public:
                                       float /*steadyZ*/ = 550.0f, uint8_t /*lightAngle*/ = 0,
                                       float /*cloudOpacity*/ = 0.0f) {}
     virtual void setTableSurfaceLighting(float /*lacquerStrength*/, float /*bumpStrength*/ = 2.4f) {}
+    virtual void setTableSurfaceMaterial(float /*roughness*/, float /*reliefStrength*/ = 1.6f) {}
     virtual void invalidateBgTexture() {}
+    virtual bool supportsGpuBgBake() const noexcept { return false; }
+    virtual bool bakeBgShader(const std::string& /*shaderSource*/, uint32_t /*bakeW*/, uint32_t /*bakeH*/,
+                              float /*u0*/, float /*u1*/, float /*u2*/, float /*u3*/,
+                              float /*baseR*/, float /*baseG*/, float /*baseB*/, float /*seed*/,
+                              float /*roughness*/ = 0.85f, float /*reliefStrength*/ = 1.6f) { return false; }
+    virtual void drawBakedBg(float /*x*/, float /*y*/, float /*w*/, float /*h*/,
+                             uint32_t /*bakedW*/, uint32_t /*bakedH*/, float /*opacity*/ = 1.0f) {}
     virtual void setShaderTime(float /*timeSeconds*/) {}
     virtual void setCameraTransform(float /*invZoom*/, float /*focusX*/, float /*focusY*/, float /*active*/) {}
     virtual void setScissorRect(float /*x*/, float /*y*/, float /*w*/, float /*h*/) {}
@@ -284,11 +292,35 @@ public:
                             float steadyZ = 550.0f, uint8_t lightAngle = 0,
                             float cloudOpacity = 0.0f);
     void drawSceneAtmospherePass(float width, float height);
+    static void setPreferLowPowerGpu(bool prefer) noexcept;
+    static bool preferLowPowerGpu() noexcept;
     void addDustWake(float x, float y, float vx, float vy, float radius = 120.0f, float puff = 0.0f) noexcept;
     void setTableSurfaceLighting(float lacquerStrength, float bumpStrength = 2.4f) noexcept;
+    void setTableSurfaceMaterial(float roughness, float reliefStrength = 1.6f) noexcept;
     void invalidateBgTexture() noexcept;
+    [[nodiscard]] bool supportsGpuBgBake() const noexcept { return backend_ && backend_->supportsGpuBgBake(); }
+    bool bakeBgShader(const std::string& shaderSource, uint32_t bakeW, uint32_t bakeH,
+                      float u0, float u1, float u2, float u3,
+                      float baseR, float baseG, float baseB, float seed = 0.0f,
+                      float roughness = 0.85f, float reliefStrength = 1.6f) {
+        return backend_ ? backend_->bakeBgShader(shaderSource, bakeW, bakeH, u0, u1, u2, u3, baseR, baseG, baseB, seed, roughness, reliefStrength) : false;
+    }
+    void drawBakedBg(float x, float y, float w, float h, uint32_t bakedW, uint32_t bakedH, float opacity = 1.0f) {
+        if (!backend_) return;
+        flush();
+        float rx = x, ry = y, rw = w, rh = h;
+        if (cameraActive_) {
+            rx = cameraViewCenterX_ + (x - cameraFocusX_) * cameraZoom_;
+            ry = cameraViewCenterY_ + (y - cameraFocusY_) * cameraZoom_;
+            rw = w * cameraZoom_;
+            rh = h * cameraZoom_;
+        }
+        backend_->drawBakedBg(rx * renderScaleX_, ry * renderScaleY_, rw * renderScaleX_, rh * renderScaleY_, bakedW, bakedH, opacity);
+    }
     [[nodiscard]] float getTableLacquer() const noexcept { return tableLacquer_; }
     [[nodiscard]] float getTableBump() const noexcept { return tableBump_; }
+    [[nodiscard]] float getTableRoughness() const noexcept { return tableRoughness_; }
+    [[nodiscard]] float getTableRelief() const noexcept { return tableRelief_; }
     void setSceneLightingActive(bool active) noexcept;
     [[nodiscard]] bool isSceneLightingActive() const noexcept { return sceneLightingActive_; }
     void setShaderTime(float timeSeconds);
@@ -628,6 +660,8 @@ private:
     size_t sceneLitStartIdx_{0};
     float tableLacquer_{0.0f};
     float tableBump_{2.4f};
+    float tableRoughness_{0.85f};
+    float tableRelief_{1.6f};
     float dustMotesIntensity_{0.0f};
     float steadyLightX_{640.0f};
     float steadyLightY_{200.0f};
